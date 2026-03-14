@@ -1,0 +1,8 @@
+{"order_id":"ORD001","customer":"Alice","product":"Laptop","amount":1299.99,"quantity":1,"date":"2024-01-15"}
+{"order_id":"ORD002","customer":"Bob","product":"Monitor","amount":499.99,"quantity":2,"date":"2024-01-16"}
+{"order_id":"ORD003","customer":"Charlie","product":"Keyboard","amount":79.99,"quantity":3,"date":"2024-01-17"}
+{"order_id":"ORD004","customer":"Diana","product":"Mouse","amount":29.99,"quantity":5,"date":"2024-01-18"}
+{"order_id":"ORD005","customer":"Eve","product":"Laptop","amount":1299.99,"quantity":1,"date":"2024-01-19"}
+{"order_id":"ORD006","customer":"Alice","product":"Headset","amount":199.99,"quantity":1,"date":"2024-01-20"}
+{"order_id":"ORD007","customer":"Bob","product":"SSD","amount":149.99,"quantity":2,"date":"2024-01-21"}
+{"order_id":"ORD008","customer":"Frank","product":"Monitor","amount":499.99,"quantity":1,"date":"2024-01-22"}
