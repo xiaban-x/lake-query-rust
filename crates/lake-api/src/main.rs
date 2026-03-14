@@ -2,10 +2,13 @@ use anyhow::Result;
 use lake_api::{create_router, AppState};
 use lake_engine::LakeQueryEngine;
 use lake_storage::{LocalFileStore, MetadataCatalog};
+use lake_vector::{
+    EmbeddingPipeline, MockEmbeddingProvider, QdrantVectorStore, VectorSearchEngine,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -40,7 +43,56 @@ async fn main() -> Result<()> {
     engine.restore_from_catalog().await?;
 
     // 创建应用状态
-    let state = Arc::new(AppState::new(engine, catalog, file_store));
+    let mut state = AppState::new(engine, catalog, file_store);
+
+    // ===== 阶段二：可选的向量搜索引擎初始化 =====
+    let qdrant_url = std::env::var("QDRANT_URL").unwrap_or_else(|_| "http://localhost:6333".to_string());
+    let collection_name = std::env::var("QDRANT_COLLECTION").unwrap_or_else(|_| "lake_embeddings".to_string());
+    let embedding_dim: usize = std::env::var("EMBEDDING_DIM")
+        .ok()
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(256); // Mock 模式默认 256 维
+
+    match QdrantVectorStore::new(&qdrant_url, &collection_name, embedding_dim).await {
+        Ok(store) => {
+            let store = Arc::new(store);
+
+            // 根据环境变量选择 Embedding Provider
+            // TODO: 阶段二完整实现后替换为 ONNX / API provider
+            let embedding_provider: Arc<dyn lake_vector::EmbeddingProvider> =
+                if let Ok(api_key) = std::env::var("EMBEDDING_API_KEY") {
+                    let base_url = std::env::var("EMBEDDING_API_URL")
+                        .unwrap_or_else(|_| "https://api.siliconflow.cn/v1".to_string());
+                    let model = std::env::var("EMBEDDING_MODEL")
+                        .unwrap_or_else(|_| "BAAI/bge-m3".to_string());
+                    let dim: usize = std::env::var("EMBEDDING_DIM")
+                        .ok()
+                        .and_then(|d| d.parse().ok())
+                        .unwrap_or(1024);
+                    info!("Using API Embedding provider: model={}", model);
+                    Arc::new(lake_vector::ApiEmbeddingProvider::new(&base_url, &api_key, &model, dim))
+                } else {
+                    info!("Using Mock Embedding provider (set EMBEDDING_API_KEY for real embeddings)");
+                    Arc::new(MockEmbeddingProvider::new(embedding_dim))
+                };
+
+            let search = VectorSearchEngine::new(embedding_provider.clone(), store.clone());
+            let pipeline = EmbeddingPipeline::new(embedding_provider, store);
+
+            state = state.with_vector(search, pipeline);
+            info!("✅ Vector search engine initialized (Qdrant at {})", qdrant_url);
+        }
+        Err(e) => {
+            warn!(
+                "⚠️  Vector search unavailable (Qdrant not reachable at {}): {}",
+                qdrant_url, e
+            );
+            warn!("   Structured data queries (CSV/JSON) will still work.");
+            warn!("   To enable vector search, start Qdrant: docker run -p 6333:6333 qdrant/qdrant");
+        }
+    }
+
+    let state = Arc::new(state);
 
     // 创建路由
     let app = create_router(state);
@@ -54,13 +106,17 @@ async fn main() -> Result<()> {
 
     info!("🌐 Server listening on http://{}", addr);
     info!("📖 API endpoints:");
-    info!("   GET  /health          - Health check");
-    info!("   POST /api/query       - Execute SQL query");
-    info!("   GET  /api/sources     - List data sources");
-    info!("   POST /api/sources/csv - Import CSV file");
-    info!("   POST /api/sources/json- Import JSON file");
-    info!("   DELETE /api/sources/{{name}} - Remove data source");
-    info!("   GET  /api/tables      - List registered tables");
+    info!("   GET  /health                - Health check");
+    info!("   POST /api/query             - Execute SQL query");
+    info!("   GET  /api/sources           - List data sources");
+    info!("   POST /api/sources/csv       - Import CSV file");
+    info!("   POST /api/sources/json      - Import JSON file");
+    info!("   POST /api/sources/document  - Import document (PDF/Word/TXT) [Phase 2]");
+    info!("   POST /api/sources/image     - Import image with OCR [Phase 2]");
+    info!("   DELETE /api/sources/{{name}}  - Remove data source");
+    info!("   POST /api/search            - Semantic search [Phase 2]");
+    info!("   GET  /api/vector/status     - Vector engine status [Phase 2]");
+    info!("   GET  /api/tables            - List registered tables");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;

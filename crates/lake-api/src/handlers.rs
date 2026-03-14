@@ -4,6 +4,10 @@ use axum::http::StatusCode;
 use axum::Json;
 use lake_core::types::QueryRequest;
 use lake_ingest::{CsvIngester, JsonIngester};
+#[cfg(feature = "doc-parse")]
+use lake_ingest::DocIngester;
+#[cfg(feature = "ocr")]
+use lake_ingest::OcrIngester;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{error, info};
@@ -355,5 +359,283 @@ pub async fn list_tables(
     match engine.list_tables().await {
         Ok(tables) => Ok(ApiResponse::ok(TablesResponse { tables })),
         Err(e) => Err(api_error(e.to_string())),
+    }
+}
+
+// ========== 文档导入 (阶段二, 需要 doc-parse feature) ==========
+
+#[cfg(feature = "doc-parse")]
+mod doc_handlers {
+    use super::*;
+
+    #[derive(Deserialize)]
+    pub struct DocIngestRequest {
+        /// 文件路径
+        pub file_path: String,
+        /// 数据源名称（可选）
+        pub source_name: Option<String>,
+    }
+
+    #[derive(Serialize)]
+    pub struct DocIngestResponse {
+        pub source_name: String,
+        pub file_type: String,
+        pub text_length: usize,
+        pub chunks: usize,
+        pub vectors_written: usize,
+        pub message: String,
+    }
+
+    pub async fn ingest_document(
+        State(state): State<Arc<AppState>>,
+        Json(request): Json<DocIngestRequest>,
+    ) -> Result<Json<ApiResponse<DocIngestResponse>>, (StatusCode, Json<ApiResponse<DocIngestResponse>>)>
+    {
+        let source_path = std::path::Path::new(&request.file_path);
+
+        if !source_path.exists() {
+            return Err(api_bad_request(format!("File not found: {}", request.file_path)));
+        }
+
+        let source_name = request.source_name.unwrap_or_else(|| {
+            source_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "unnamed".to_string())
+        });
+
+        // 1. 导入文件到数据湖
+        let stored_path = match state.file_store.import_file(source_path) {
+            Ok(p) => p,
+            Err(e) => return Err(api_error(format!("Failed to import file: {}", e))),
+        };
+
+        // 2. 提取文本
+        let analysis = match DocIngester::analyze(&stored_path) {
+            Ok(a) => a,
+            Err(e) => return Err(api_error(format!("Document analysis failed: {}", e))),
+        };
+
+        // 3. 注册元数据
+        let meta = DocIngester::create_metadata(&source_name, &stored_path, &analysis);
+        if let Err(e) = state.catalog.register_source(&meta) {
+            return Err(api_error(format!("Failed to register source: {}", e)));
+        }
+
+        // 4. 如果 Embedding 管道可用，处理文本 → 向量
+        let (chunks, vectors_written) = if let Some(pipeline) = &state.embedding_pipeline {
+            match pipeline
+                .process_text(
+                    &analysis.text,
+                    &meta.id,
+                    "document",
+                    &stored_path.to_string_lossy(),
+                    &source_name,
+                    &serde_json::json!({
+                        "file_type": analysis.file_type,
+                        "page_count": analysis.page_count,
+                    })
+                    .to_string(),
+                )
+                .await
+            {
+                Ok(result) => (result.total_chunks, result.vectors_written),
+                Err(e) => {
+                    error!("Embedding pipeline failed (document still registered): {}", e);
+                    (0, 0)
+                }
+            }
+        } else {
+            info!("Embedding pipeline not available, document registered without vectors");
+            (0, 0)
+        };
+
+        info!(
+            "Document ingested: {} (type={}, text_length={}, chunks={}, vectors={})",
+            source_name, analysis.file_type, analysis.text_length, chunks, vectors_written
+        );
+
+        Ok(ApiResponse::ok(DocIngestResponse {
+            source_name: source_name.clone(),
+            file_type: analysis.file_type,
+            text_length: analysis.text_length,
+            chunks,
+            vectors_written,
+            message: format!("Successfully ingested document '{}'", source_name),
+        }))
+    }
+}
+
+#[cfg(feature = "doc-parse")]
+pub use doc_handlers::ingest_document;
+
+// ========== OCR 图片导入 (阶段二, 需要 ocr feature) ==========
+
+#[cfg(feature = "ocr")]
+mod ocr_handlers {
+    use super::*;
+
+    #[derive(Deserialize)]
+    pub struct OcrIngestRequest {
+        /// 文件路径
+        pub file_path: String,
+        /// 数据源名称（可选）
+        pub source_name: Option<String>,
+        /// OCR 语言 (默认 "eng")
+        #[serde(default = "default_ocr_lang")]
+        pub language: String,
+    }
+
+    fn default_ocr_lang() -> String {
+        "eng".to_string()
+    }
+
+    #[derive(Serialize)]
+    pub struct OcrIngestResponse {
+        pub source_name: String,
+        pub image_size: String,
+        pub text_length: usize,
+        pub chunks: usize,
+        pub vectors_written: usize,
+        pub message: String,
+    }
+
+    pub async fn ingest_image(
+        State(state): State<Arc<AppState>>,
+        Json(request): Json<OcrIngestRequest>,
+    ) -> Result<Json<ApiResponse<OcrIngestResponse>>, (StatusCode, Json<ApiResponse<OcrIngestResponse>>)>
+    {
+        let source_path = std::path::Path::new(&request.file_path);
+
+        if !source_path.exists() {
+            return Err(api_bad_request(format!("File not found: {}", request.file_path)));
+        }
+
+        let source_name = request.source_name.unwrap_or_else(|| {
+            source_path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "unnamed".to_string())
+        });
+
+        // 1. 导入文件
+        let stored_path = match state.file_store.import_file(source_path) {
+            Ok(p) => p,
+            Err(e) => return Err(api_error(format!("Failed to import file: {}", e))),
+        };
+
+        // 2. OCR 识别
+        let analysis = match OcrIngester::analyze(&stored_path, &request.language) {
+            Ok(a) => a,
+            Err(e) => return Err(api_error(format!("OCR failed: {}", e))),
+        };
+
+        // 3. 注册元数据
+        let meta = OcrIngester::create_metadata(&source_name, &stored_path, &analysis);
+        if let Err(e) = state.catalog.register_source(&meta) {
+            return Err(api_error(format!("Failed to register source: {}", e)));
+        }
+
+        // 4. Embedding 管道
+        let (chunks, vectors_written) = if let Some(pipeline) = &state.embedding_pipeline {
+            match pipeline
+                .process_text(
+                    &analysis.text,
+                    &meta.id,
+                    "image",
+                    &stored_path.to_string_lossy(),
+                    &source_name,
+                    &serde_json::json!({
+                        "width": analysis.width,
+                        "height": analysis.height,
+                        "language": analysis.language,
+                    })
+                    .to_string(),
+                )
+                .await
+            {
+                Ok(result) => (result.total_chunks, result.vectors_written),
+                Err(e) => {
+                    error!("Embedding pipeline failed (OCR still registered): {}", e);
+                    (0, 0)
+                }
+            }
+        } else {
+            (0, 0)
+        };
+
+        let image_size = format!("{}x{}", analysis.width, analysis.height);
+
+        info!(
+            "Image ingested: {} ({}), OCR text_length={}, vectors={}",
+            source_name, image_size, analysis.text.len(), vectors_written
+        );
+
+        Ok(ApiResponse::ok(OcrIngestResponse {
+            source_name: source_name.clone(),
+            image_size,
+            text_length: analysis.text.len(),
+            chunks,
+            vectors_written,
+            message: format!("Successfully processed image '{}' via OCR", source_name),
+        }))
+    }
+}
+
+#[cfg(feature = "ocr")]
+pub use ocr_handlers::ingest_image;
+
+// ========== 语义搜索 (阶段二) ==========
+
+pub async fn semantic_search(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<lake_vector::SearchRequest>,
+) -> Result<Json<ApiResponse<lake_vector::SearchResult>>, (StatusCode, Json<ApiResponse<lake_vector::SearchResult>>)>
+{
+    let search_engine = match &state.vector_search {
+        Some(engine) => engine,
+        None => {
+            return Err(api_error(
+                "Vector search is not available. Qdrant may not be configured.".to_string(),
+            ));
+        }
+    };
+
+    info!("Semantic search request: '{}'", request.query);
+
+    match search_engine.search(&request).await {
+        Ok(result) => Ok(ApiResponse::ok(result)),
+        Err(e) => {
+            error!("Semantic search failed: {}", e);
+            Err(api_error(e.to_string()))
+        }
+    }
+}
+
+// ========== 向量状态 (阶段二) ==========
+
+#[derive(Serialize)]
+pub struct VectorStatusResponse {
+    pub available: bool,
+    pub embedding_provider: Option<String>,
+    pub vector_count: Option<u64>,
+}
+
+pub async fn vector_status(
+    State(state): State<Arc<AppState>>,
+) -> Json<ApiResponse<VectorStatusResponse>> {
+    if let Some(search) = &state.vector_search {
+        let count = search.vector_store().count().await.ok();
+        ApiResponse::ok(VectorStatusResponse {
+            available: true,
+            embedding_provider: Some(search.embedding_provider().name().to_string()),
+            vector_count: count,
+        })
+    } else {
+        ApiResponse::ok(VectorStatusResponse {
+            available: false,
+            embedding_provider: None,
+            vector_count: None,
+        })
     }
 }

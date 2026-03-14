@@ -1,0 +1,39 @@
+[package]
+name = "lake-vector"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+onnx = ["dep:ort", "dep:tokenizers", "dep:ndarray"]
+
+[dependencies]
+lake-core = { workspace = true }
+lake-storage = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+
+# Qdrant 向量数据库客户端
+qdrant-client = { workspace = true }
+
+# ONNX Runtime (本地 Embedding 推理, 可选)
+ort = { workspace = true, optional = true }
+
+# HuggingFace Tokenizer (可选)
+tokenizers = { workspace = true, optional = true }
+
+# Tensor 操作 (可选)
+ndarray = { workspace = true, optional = true }
+
+# HTTP client (用于远程 Embedding API)
+reqwest = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

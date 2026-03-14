@@ -7,11 +7,17 @@ edition.workspace = true
 name = "lake-server"
 path = "src/main.rs"
 
+[features]
+default = ["doc-parse"]
+doc-parse = ["lake-ingest/doc-parse"]
+ocr = ["lake-ingest/ocr"]
+
 [dependencies]
 lake-core = { workspace = true }
 lake-storage = { workspace = true }
 lake-engine = { workspace = true }
 lake-ingest = { workspace = true }
+lake-vector = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

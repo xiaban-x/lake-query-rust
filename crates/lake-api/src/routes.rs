@@ -8,18 +8,35 @@ use tower_http::trace::TraceLayer;
 
 /// 创建 HTTP 路由
 pub fn create_router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let mut router = Router::new()
         // 健康检查
         .route("/health", get(handlers::health_check))
         // 查询接口
         .route("/api/query", post(handlers::execute_query))
-        // 数据源管理
+        // 数据源管理 (阶段一)
         .route("/api/sources", get(handlers::list_sources))
         .route("/api/sources/csv", post(handlers::ingest_csv))
         .route("/api/sources/json", post(handlers::ingest_json))
         .route("/api/sources/{table_name}", delete(handlers::remove_source))
+        // 语义搜索 (阶段二)
+        .route("/api/search", post(handlers::semantic_search))
+        // 向量状态 (阶段二)
+        .route("/api/vector/status", get(handlers::vector_status))
         // 表信息
-        .route("/api/tables", get(handlers::list_tables))
+        .route("/api/tables", get(handlers::list_tables));
+
+    // 非结构化数据导入 (阶段二, 需要对应 feature)
+    #[cfg(feature = "doc-parse")]
+    {
+        router = router.route("/api/sources/document", post(handlers::ingest_document));
+    }
+
+    #[cfg(feature = "ocr")]
+    {
+        router = router.route("/api/sources/image", post(handlers::ingest_image));
+    }
+
+    router
         .with_state(state)
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
