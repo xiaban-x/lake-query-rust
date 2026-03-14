@@ -92,7 +92,15 @@ impl LakeQueryEngine {
 
     /// 注册 JSON 文件为可查询表
     pub async fn register_json(&self, table_name: &str, file_path: &Path) -> Result<()> {
-        let options = NdJsonReadOptions::default();
+        // 根据文件实际扩展名设置 file_extension，
+        // DataFusion 默认只匹配 ".json"，但我们的文件可能是 ".ndjson"
+        let ext = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e))
+            .unwrap_or_else(|| ".json".to_string());
+
+        let options = NdJsonReadOptions::default().file_extension(&ext);
 
         self.ctx
             .register_json(
