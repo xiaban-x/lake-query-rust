@@ -152,7 +152,7 @@ impl MetadataCatalog {
         let mut result = Vec::new();
         for (id, table_name, source_type_str, file_path, row_count, file_size_bytes, created_at, updated_at) in sources {
             let source_type = parse_source_type(&source_type_str);
-            let columns = self.get_columns_for_source(&id)?;
+            let columns = Self::get_columns_for_source_with_conn(&conn, &id)?;
 
             result.push(DataSourceMeta {
                 id,
@@ -206,9 +206,8 @@ impl MetadataCatalog {
         }
     }
 
-    /// 获取数据源的列信息
-    fn get_columns_for_source(&self, source_id: &str) -> Result<Vec<ColumnSchema>> {
-        let conn = self.conn.lock().unwrap();
+    /// 获取数据源的列信息（内部方法，使用已有连接，避免 Mutex 死锁）
+    fn get_columns_for_source_with_conn(conn: &Connection, source_id: &str) -> Result<Vec<ColumnSchema>> {
         let mut stmt = conn.prepare(
             "SELECT column_name, data_type, nullable FROM column_schemas
              WHERE source_id = ?1 ORDER BY column_order",
