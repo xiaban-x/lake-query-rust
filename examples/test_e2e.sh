@@ -13,6 +13,11 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
+# JSON 格式化辅助函数（确保中文正常显示）
+json_pretty() {
+  python3 -c "import sys,json; print(json.dumps(json.load(sys.stdin), indent=4, ensure_ascii=False))" 2>/dev/null || cat
+}
+
 echo ""
 echo "======================================"
 echo "  Lake Query Engine E2E 测试"
@@ -39,7 +44,7 @@ echo ""
 echo -e "${BLUE}[Step 1] 检查向量引擎状态...${NC}"
 
 VECTOR_STATUS=$(curl -s "${API_BASE}/api/vector/status")
-echo "向量引擎状态: ${VECTOR_STATUS}" | python3 -m json.tool 2>/dev/null || echo "${VECTOR_STATUS}"
+echo "${VECTOR_STATUS}" | json_pretty
 
 AVAILABLE=$(echo "${VECTOR_STATUS}" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['available'])" 2>/dev/null)
 if [ "$AVAILABLE" != "True" ]; then
@@ -67,7 +72,7 @@ RESULT1=$(curl -s -X POST "${API_BASE}/api/sources/text" \
     "text": "房屋租赁合同 甲方（出租方）：张三 乙方（承租方）：李四 租赁房屋位于北京市朝阳区望京SOHO T1栋2203室。月租金为人民币8500元整。租赁期限自2026年1月1日至2027年12月31日。押金为两个月租金共计17000元。双方需遵守合同条款。",
     "metadata": "{\"image_file\": \"contract_photo.jpg\", \"ocr_language\": \"chi_sim\"}"
   }')
-echo "  结果: $(echo "${RESULT1}" | python3 -m json.tool 2>/dev/null || echo "${RESULT1}")"
+echo "  结果: $(echo "${RESULT1}" | json_pretty)"
 echo ""
 
 # 场景2：一张发票照片
@@ -80,7 +85,7 @@ RESULT2=$(curl -s -X POST "${API_BASE}/api/sources/text" \
     "text": "北京海底捞餐饮有限公司 增值税普通发票 开票日期：2026年3月10日 金额：328.00元 税额：19.68元 价税合计：347.68元 项目：餐饮服务 付款方：李四",
     "metadata": "{\"image_file\": \"receipt_haidilao.jpg\"}"
   }')
-echo "  结果: $(echo "${RESULT2}" | python3 -m json.tool 2>/dev/null || echo "${RESULT2}")"
+echo "  结果: $(echo "${RESULT2}" | json_pretty)"
 echo ""
 
 # 场景3：一张手写笔记照片
@@ -93,7 +98,7 @@ RESULT3=$(curl -s -X POST "${API_BASE}/api/sources/text" \
     "text": "2026年3月14日产品评审会议 参会人：王总、技术组全员 讨论内容：1. 新版本发布时间表确定为4月15日 2. 需要完成用户数据迁移方案 3. UI改版需在下周提交设计稿 行动项：张工负责数据库迁移脚本，刘工负责前端重构",
     "metadata": "{\"image_file\": \"meeting_notes.jpg\"}"
   }')
-echo "  结果: $(echo "${RESULT3}" | python3 -m json.tool 2>/dev/null || echo "${RESULT3}")"
+echo "  结果: $(echo "${RESULT3}" | json_pretty)"
 echo ""
 
 # 场景4：一篇英文文档
@@ -106,13 +111,13 @@ RESULT4=$(curl -s -X POST "${API_BASE}/api/sources/text" \
     "text": "Rust Programming Language Notes: Ownership is the key concept in Rust. Every value has a single owner, and when the owner goes out of scope, the value is dropped. Borrowing allows you to reference data without taking ownership. The borrow checker ensures memory safety at compile time without garbage collection. Lifetimes are a way of expressing the scope of borrows.",
     "metadata": "{\"topic\": \"rust programming\"}"
   }')
-echo "  结果: $(echo "${RESULT4}" | python3 -m json.tool 2>/dev/null || echo "${RESULT4}")"
+echo "  结果: $(echo "${RESULT4}" | json_pretty)"
 echo ""
 
 # ========== Step 3: 检查向量状态（确认数据已写入） ==========
 echo -e "${BLUE}[Step 3] 检查向量数据写入状态...${NC}"
 VECTOR_STATUS2=$(curl -s "${API_BASE}/api/vector/status")
-echo "  $(echo "${VECTOR_STATUS2}" | python3 -m json.tool 2>/dev/null || echo "${VECTOR_STATUS2}")"
+echo "  $(echo "${VECTOR_STATUS2}" | json_pretty)"
 echo ""
 
 # ========== Step 4: 语义搜索测试 ==========
@@ -128,7 +133,7 @@ SEARCH1=$(curl -s -X POST "${API_BASE}/api/search" \
     "top_k": 5
   }')
 echo "  结果:"
-echo "${SEARCH1}" | python3 -m json.tool 2>/dev/null || echo "${SEARCH1}"
+echo "${SEARCH1}" | json_pretty
 echo ""
 
 # 搜索2：找发票相关
@@ -140,7 +145,7 @@ SEARCH2=$(curl -s -X POST "${API_BASE}/api/search" \
     "top_k": 5
   }')
 echo "  结果:"
-echo "${SEARCH2}" | python3 -m json.tool 2>/dev/null || echo "${SEARCH2}"
+echo "${SEARCH2}" | json_pretty
 echo ""
 
 # 搜索3：找会议相关
@@ -152,7 +157,7 @@ SEARCH3=$(curl -s -X POST "${API_BASE}/api/search" \
     "top_k": 5
   }')
 echo "  结果:"
-echo "${SEARCH3}" | python3 -m json.tool 2>/dev/null || echo "${SEARCH3}"
+echo "${SEARCH3}" | json_pretty
 echo ""
 
 # 搜索4：英文搜索
@@ -164,7 +169,7 @@ SEARCH4=$(curl -s -X POST "${API_BASE}/api/search" \
     "top_k": 5
   }')
 echo "  结果:"
-echo "${SEARCH4}" | python3 -m json.tool 2>/dev/null || echo "${SEARCH4}"
+echo "${SEARCH4}" | json_pretty
 echo ""
 
 # 搜索5：按类型过滤 - 只搜图片类型
@@ -177,7 +182,7 @@ SEARCH5=$(curl -s -X POST "${API_BASE}/api/search" \
     "source_type": "image"
   }')
 echo "  结果:"
-echo "${SEARCH5}" | python3 -m json.tool 2>/dev/null || echo "${SEARCH5}"
+echo "${SEARCH5}" | json_pretty
 echo ""
 
 echo "======================================"

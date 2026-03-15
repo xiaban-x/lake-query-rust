@@ -163,7 +163,13 @@ impl QdrantVectorStore {
             .map(|point| {
                 let payload = &point.payload;
                 SearchHit {
-                    id: format!("{:?}", point.id),
+                    id: point.id
+                        .and_then(|pid| pid.point_id_options)
+                        .map(|opts| match opts {
+                            qdrant_client::qdrant::point_id::PointIdOptions::Uuid(u) => u,
+                            qdrant_client::qdrant::point_id::PointIdOptions::Num(n) => n.to_string(),
+                        })
+                        .unwrap_or_default(),
                     score: point.score,
                     text: payload
                         .get("text")
