@@ -286,11 +286,17 @@ impl EmbeddingProvider for ApiEmbeddingProvider {
             input: vec![text.to_string()],
         };
 
-        let response = self
+        let mut req = self
             .client
             .post(format!("{}/embeddings", self.base_url))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
+            .header("Content-Type", "application/json");
+
+        // 仅在 api_key 非空时添加 Authorization header（支持本地无 Key 部署）
+        if !self.api_key.is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", self.api_key));
+        }
+
+        let response = req
             .json(&request)
             .send()
             .await
@@ -319,11 +325,16 @@ impl EmbeddingProvider for ApiEmbeddingProvider {
             input: texts.to_vec(),
         };
 
-        let response = self
+        let mut req = self
             .client
             .post(format!("{}/embeddings", self.base_url))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
+            .header("Content-Type", "application/json");
+
+        if !self.api_key.is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", self.api_key));
+        }
+
+        let response = req
             .json(&request)
             .send()
             .await

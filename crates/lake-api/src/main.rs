@@ -59,21 +59,22 @@ async fn main() -> Result<()> {
             let store = Arc::new(store);
 
             // 根据环境变量选择 Embedding Provider
-            // TODO: 阶段二完整实现后替换为 ONNX / API provider
+            // 优先检查 EMBEDDING_API_URL（支持本地无 Key 部署），其次检查 EMBEDDING_API_KEY
             let embedding_provider: Arc<dyn lake_vector::EmbeddingProvider> =
-                if let Ok(api_key) = std::env::var("EMBEDDING_API_KEY") {
+                if std::env::var("EMBEDDING_API_URL").is_ok() || std::env::var("EMBEDDING_API_KEY").is_ok() {
                     let base_url = std::env::var("EMBEDDING_API_URL")
                         .unwrap_or_else(|_| "https://api.siliconflow.cn/v1".to_string());
+                    let api_key = std::env::var("EMBEDDING_API_KEY").unwrap_or_default();
                     let model = std::env::var("EMBEDDING_MODEL")
                         .unwrap_or_else(|_| "BAAI/bge-m3".to_string());
                     let dim: usize = std::env::var("EMBEDDING_DIM")
                         .ok()
                         .and_then(|d| d.parse().ok())
                         .unwrap_or(1024);
-                    info!("Using API Embedding provider: model={}", model);
+                    info!("Using API Embedding provider: model={}, base_url={}", model, base_url);
                     Arc::new(lake_vector::ApiEmbeddingProvider::new(&base_url, &api_key, &model, dim))
                 } else {
-                    info!("Using Mock Embedding provider (set EMBEDDING_API_KEY for real embeddings)");
+                    info!("Using Mock Embedding provider (set EMBEDDING_API_URL for real embeddings)");
                     Arc::new(MockEmbeddingProvider::new(embedding_dim))
                 };
 
