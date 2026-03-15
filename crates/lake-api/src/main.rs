@@ -46,7 +46,8 @@ async fn main() -> Result<()> {
     let mut state = AppState::new(engine, catalog, file_store);
 
     // ===== 阶段二：可选的向量搜索引擎初始化 =====
-    let qdrant_url = std::env::var("QDRANT_URL").unwrap_or_else(|_| "http://localhost:6333".to_string());
+    // qdrant-client 使用 gRPC 通信，默认端口 6334（不是 HTTP 的 6333）
+    let qdrant_url = std::env::var("QDRANT_URL").unwrap_or_else(|_| "http://localhost:6334".to_string());
     let collection_name = std::env::var("QDRANT_COLLECTION").unwrap_or_else(|_| "lake_embeddings".to_string());
     let embedding_dim: usize = std::env::var("EMBEDDING_DIM")
         .ok()
@@ -111,6 +112,7 @@ async fn main() -> Result<()> {
     info!("   GET  /api/sources           - List data sources");
     info!("   POST /api/sources/csv       - Import CSV file");
     info!("   POST /api/sources/json      - Import JSON file");
+    info!("   POST /api/sources/text      - Import text + vectorize [Phase 2]");
     info!("   POST /api/sources/document  - Import document (PDF/Word/TXT) [Phase 2]");
     info!("   POST /api/sources/image     - Import image with OCR [Phase 2]");
     info!("   DELETE /api/sources/{{name}}  - Remove data source");

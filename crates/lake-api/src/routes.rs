@@ -18,6 +18,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/sources/csv", post(handlers::ingest_csv))
         .route("/api/sources/json", post(handlers::ingest_json))
         .route("/api/sources/{table_name}", delete(handlers::remove_source))
+        // 通用文本导入 + 向量化 (阶段二)
+        .route("/api/sources/text", post(handlers::ingest_text))
         // 语义搜索 (阶段二)
         .route("/api/search", post(handlers::semantic_search))
         // 向量状态 (阶段二)

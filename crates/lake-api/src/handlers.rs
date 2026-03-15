@@ -585,6 +585,95 @@ mod ocr_handlers {
 #[cfg(feature = "ocr")]
 pub use ocr_handlers::ingest_image;
 
+// ========== 通用文本导入 + 向量化 (阶段二) ==========
+// 支持直接导入文本内容并生成向量，无需文件解析依赖
+
+#[derive(Deserialize)]
+pub struct TextIngestRequest {
+    /// 文本内容
+    pub text: String,
+    /// 数据源名称
+    pub source_name: String,
+    /// 数据源类型（可选，默认 "text"）
+    #[serde(default = "default_source_type")]
+    pub source_type: String,
+    /// 额外元数据（可选，JSON 格式字符串）
+    #[serde(default)]
+    pub metadata: Option<String>,
+}
+
+fn default_source_type() -> String {
+    "text".to_string()
+}
+
+#[derive(Serialize)]
+pub struct TextIngestResponse {
+    pub source_name: String,
+    pub source_type: String,
+    pub text_length: usize,
+    pub chunks: usize,
+    pub vectors_written: usize,
+    pub message: String,
+}
+
+pub async fn ingest_text(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<TextIngestRequest>,
+) -> Result<Json<ApiResponse<TextIngestResponse>>, (StatusCode, Json<ApiResponse<TextIngestResponse>>)>
+{
+    if request.text.trim().is_empty() {
+        return Err(api_bad_request("Text content cannot be empty".to_string()));
+    }
+
+    let text_length = request.text.len();
+    let metadata = request.metadata.unwrap_or_else(|| "{}".to_string());
+
+    // 生成一个唯一的 source_id
+    let source_id = uuid::Uuid::new_v4().to_string();
+
+    // 如果 Embedding 管道可用，处理文本 → 向量
+    let (chunks, vectors_written) = if let Some(pipeline) = &state.embedding_pipeline {
+        match pipeline
+            .process_text(
+                &request.text,
+                &source_id,
+                &request.source_type,
+                "",  // 无文件路径
+                &request.source_name,
+                &metadata,
+            )
+            .await
+        {
+            Ok(result) => (result.total_chunks, result.vectors_written),
+            Err(e) => {
+                error!("Embedding pipeline failed: {}", e);
+                return Err(api_error(format!("Embedding pipeline failed: {}", e)));
+            }
+        }
+    } else {
+        return Err(api_error(
+            "Vector search is not available. Qdrant may not be running.".to_string(),
+        ));
+    };
+
+    info!(
+        "Text ingested: {} (type={}, text_length={}, chunks={}, vectors={})",
+        request.source_name, request.source_type, text_length, chunks, vectors_written
+    );
+
+    Ok(ApiResponse::ok(TextIngestResponse {
+        source_name: request.source_name.clone(),
+        source_type: request.source_type,
+        text_length,
+        chunks,
+        vectors_written,
+        message: format!(
+            "Successfully ingested text '{}' ({} chunks, {} vectors)",
+            request.source_name, chunks, vectors_written
+        ),
+    }))
+}
+
 // ========== 语义搜索 (阶段二) ==========
 
 pub async fn semantic_search(

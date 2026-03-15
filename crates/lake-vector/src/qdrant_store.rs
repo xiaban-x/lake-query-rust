@@ -42,6 +42,7 @@ impl QdrantVectorStore {
 
         let client = Qdrant::from_url(url)
             .timeout(std::time::Duration::from_secs(10))
+            .skip_compatibility_check() // 跳过客户端-服务器版本兼容性检查
             .build()
             .context("Failed to connect to Qdrant")?;
 

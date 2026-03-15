@@ -86,11 +86,13 @@ impl EmbeddingPipeline {
             // 3. 批量生成 Embedding
             let embeddings = self.embedding.embed_batch(&texts).await?;
 
-            // 4. 构建 Qdrant points
+            // 4. 构建 Qdrant points (ID 必须是合法 UUID 格式)
             let ids: Vec<String> = batch_chunks
                 .iter()
                 .map(|c| {
-                    format!("{}_{}", source_id, c.chunk_index)
+                    // 基于 source_id + chunk_index 生成确定性 UUID v5
+                    let name = format!("{}_{}", source_id, c.chunk_index);
+                    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).to_string()
                 })
                 .collect();
 
