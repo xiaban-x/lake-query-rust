@@ -127,8 +127,13 @@ impl AiPlanner {
         let tools = ToolRegistry::all_tools(has_vector);
 
         // 4. 调用 LLM
-        let llm_response = self.llm.chat(&messages, Some(&tools)).await
-            .context("LLM chat request failed")?;
+        let llm_response = match self.llm.chat(&messages, Some(&tools)).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                error!("LLM chat request failed: {:#}", e);
+                anyhow::bail!("LLM chat request failed: {:#}", e);
+            }
+        };
 
         let tokens_used = llm_response.usage.as_ref().map(|u| u.total_tokens);
 

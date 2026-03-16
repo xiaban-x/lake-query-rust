@@ -69,7 +69,11 @@ pub struct OpenAiCompatibleClient {
 impl OpenAiCompatibleClient {
     /// 创建客户端实例
     pub fn new(config: LlmConfig) -> Self {
-        let client = Client::new();
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(120)) // LLM 请求可能较慢，给 120 秒
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         info!(
             "LLM client initialized: model={}, base_url={}",
             config.model, config.base_url
@@ -128,23 +132,37 @@ impl LlmProvider for OpenAiCompatibleClient {
             request = request.header("Authorization", format!("Bearer {}", self.config.api_key));
         }
 
-        let response = request
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("Failed to send request to LLM API at {}", url))?;
+        let response = match request.json(&body).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                // 区分各种网络错误原因
+                if e.is_timeout() {
+                    anyhow::bail!("LLM API request timed out (url={}): {}", url, e);
+                } else if e.is_connect() {
+                    anyhow::bail!("Cannot connect to LLM API at {}: {}", url, e);
+                } else {
+                    anyhow::bail!("Failed to send request to LLM API at {}: {}", url, e);
+                }
+            }
+        };
 
         let status = response.status();
         if !status.is_success() {
             let error_text = response.text().await.unwrap_or_else(|_| "Unknown error".to_string());
-            warn!("LLM API error ({}): {}", status, error_text);
-            anyhow::bail!("LLM API returned error {}: {}", status, error_text);
+            warn!("LLM API error (status={}, url={}): {}", status, url, error_text);
+            anyhow::bail!("LLM API returned error {} (url={}): {}", status, url, error_text);
         }
 
-        let api_response: OpenAiChatResponse = response
-            .json()
-            .await
-            .context("Failed to parse LLM API response")?;
+        let body_text = response.text().await
+            .context("Failed to read LLM API response body")?;
+
+        debug!("LLM raw response: {}", &body_text[..body_text.len().min(2000)]);
+
+        let api_response: OpenAiChatResponse = serde_json::from_str(&body_text)
+            .with_context(|| format!(
+                "Failed to parse LLM API response as JSON. Response body (first 500 chars): {}",
+                &body_text[..body_text.len().min(500)]
+            ))?;
 
         debug!("LLM response: {:?}", api_response);
 

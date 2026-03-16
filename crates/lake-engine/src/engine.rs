@@ -63,23 +63,30 @@ impl LakeQueryEngine {
     }
 
     /// 注册 CSV 文件为可查询表
+    ///
+    /// 如果同名表已存在，先注销再注册（支持重复导入/覆盖）。
     pub async fn register_csv(&self, table_name: &str, file_path: &Path) -> Result<()> {
+        // 如果同名表已存在，先注销（DataFusion 不允许重复注册）
+        if self.ctx.table_exist(table_name).unwrap_or(false) {
+            info!("Table '{}' already exists, deregistering first", table_name);
+            let _ = self.ctx.deregister_table(table_name);
+        }
+
+        let path_str = file_path.to_str().unwrap_or_default();
+
         let options = CsvReadOptions::new()
             .has_header(true)
             .file_extension(".csv");
 
         self.ctx
-            .register_csv(
-                table_name,
-                file_path.to_str().unwrap_or_default(),
-                options,
-            )
+            .register_csv(table_name, path_str, options)
             .await
             .with_context(|| {
                 format!(
-                    "Failed to register CSV '{}' as table '{}'",
+                    "Failed to register CSV '{}' as table '{}' (path exists: {})",
                     file_path.display(),
-                    table_name
+                    table_name,
+                    file_path.exists()
                 )
             })?;
 
@@ -91,7 +98,15 @@ impl LakeQueryEngine {
     }
 
     /// 注册 JSON 文件为可查询表
+    ///
+    /// 如果同名表已存在，先注销再注册（支持重复导入/覆盖）。
     pub async fn register_json(&self, table_name: &str, file_path: &Path) -> Result<()> {
+        // 如果同名表已存在，先注销
+        if self.ctx.table_exist(table_name).unwrap_or(false) {
+            info!("Table '{}' already exists, deregistering first", table_name);
+            let _ = self.ctx.deregister_table(table_name);
+        }
+
         // 根据文件实际扩展名设置 file_extension，
         // DataFusion 默认只匹配 ".json"，但我们的文件可能是 ".ndjson"
         let ext = file_path
@@ -111,9 +126,10 @@ impl LakeQueryEngine {
             .await
             .with_context(|| {
                 format!(
-                    "Failed to register JSON '{}' as table '{}'",
+                    "Failed to register JSON '{}' as table '{}' (path exists: {})",
                     file_path.display(),
-                    table_name
+                    table_name,
+                    file_path.exists()
                 )
             })?;
 

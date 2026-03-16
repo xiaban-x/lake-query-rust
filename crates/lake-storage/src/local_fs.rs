@@ -60,16 +60,19 @@ impl LocalFileStore {
         self.metadata_dir().join("catalog.db")
     }
 
-    /// 将文件存储到原始数据目录，返回存储后的完整路径
+    /// 将文件存储到原始数据目录，返回存储后的**绝对路径**
     pub fn store_raw_file(&self, file_name: &str, content: &[u8]) -> Result<PathBuf> {
         let dest = self.raw_dir().join(file_name);
         std::fs::write(&dest, content)
             .with_context(|| format!("Failed to write file to {:?}", dest))?;
-        info!("Stored raw file: {:?} ({} bytes)", dest, content.len());
-        Ok(dest)
+        let abs_dest = dest.canonicalize().unwrap_or_else(|_| dest.clone());
+        info!("Stored raw file: {:?} ({} bytes)", abs_dest, content.len());
+        Ok(abs_dest)
     }
 
     /// 从外部路径复制文件到原始数据目录
+    ///
+    /// 返回存储后的**绝对路径**（确保 DataFusion 等引擎能正确读取文件）。
     pub fn import_file(&self, source_path: &Path) -> Result<PathBuf> {
         let file_name = source_path
             .file_name()
@@ -77,8 +80,11 @@ impl LocalFileStore {
         let dest = self.raw_dir().join(file_name);
         std::fs::copy(source_path, &dest)
             .with_context(|| format!("Failed to copy {:?} to {:?}", source_path, dest))?;
-        info!("Imported file: {:?} -> {:?}", source_path, dest);
-        Ok(dest)
+        // 返回绝对路径，避免 DataFusion 等引擎因相对路径解析失败
+        let abs_dest = dest.canonicalize()
+            .unwrap_or_else(|_| dest.clone());
+        info!("Imported file: {:?} -> {:?}", source_path, abs_dest);
+        Ok(abs_dest)
     }
 
     /// 获取原始数据目录下某个文件的完整路径

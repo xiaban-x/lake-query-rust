@@ -215,7 +215,7 @@ pub async fn ingest_csv(
     // 在查询引擎中注册
     let engine = state.engine.write().await;
     if let Err(e) = engine.register_csv(&table_name, &stored_path).await {
-        return Err(api_error(format!("Failed to register in engine: {}", e)));
+        return Err(api_error(format!("Failed to register in engine: {:#}", e)));
     }
 
     let columns: Vec<ColumnInfo> = analysis
@@ -285,7 +285,7 @@ pub async fn ingest_json(
 
     let engine = state.engine.write().await;
     if let Err(e) = engine.register_json(&table_name, &stored_path).await {
-        return Err(api_error(format!("Failed to register in engine: {}", e)));
+        return Err(api_error(format!("Failed to register in engine: {:#}", e)));
     }
 
     let columns: Vec<ColumnInfo> = analysis
@@ -785,8 +785,9 @@ pub async fn ai_query(
             }))
         }
         Err(e) => {
-            error!("AI query failed: {}", e);
-            Err(api_error(format!("AI query failed: {}", e)))
+            // 使用 {:#} 打印完整错误链（包含所有 context）
+            error!("AI query failed: {:#}", e);
+            Err(api_error(format!("AI query failed: {:#}", e)))
         }
     }
 }
