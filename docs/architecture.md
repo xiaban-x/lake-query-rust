@@ -342,7 +342,11 @@ SQL 执行   向量检索
   ]
 }
 ```
-
+          # 向量数据库 (端口 6333/6334)
+├── web-ui              # Next.js 16 前端界面 (端口 8080)
+├── (可选) ollama       # 本地 LLM (端口 11434)
+└── (可选) minio        # 本地 S3 兼容对象存储 (端口 9000)
+```
 ---
 
 ### 阶段四：生产化
@@ -355,7 +359,7 @@ SQL 执行   向量检索
 |------|------|-------------|------|
 | **对象存储** | S3 兼容协议 | `aws-sdk-s3` 或 `opendal` | 对接 COS/OSS/MinIO/S3 |
 | **增量同步** | IMAP IDLE + 文件系统 Watch | `async-imap` (IDLE) + `notify 7.x` | 邮件实时同步 + 文件变更监听 |
-| **Web 前端** | React / Vue | 独立前端项目 | SQL 编辑器、数据源管理、查询结果可视化 |
+| **Web 前端** | Next.js 16 | 独立前端项目 (`web-ui/`) | SQL 编辑器、数据源管理、查询结果可视化、SSR |
 | **前端 SQL 编辑器** | Monaco Editor | `@monaco-editor/react` | 代码高亮、自动补全 |
 | **权限控制** | JWT 认证 | `jsonwebtoken 9.x` + `argon2 0.5` | 用户认证与授权 |
 | **多租户隔离** | 自研 | 基于 DataFusion Catalog 的 namespace 隔离 | 数据源按租户隔离 |
@@ -369,11 +373,7 @@ SQL 执行   向量检索
 ```
 docker-compose.yml
 ├── lake-server         # Rust 查询引擎 + API (端口 3000)
-├── qdrant              # 向量数据库 (端口 6333/6334)
-├── web-ui              # 前端界面 (端口 8080)
-├── (可选) ollama       # 本地 LLM (端口 11434)
-└── (可选) minio        # 本地 S3 兼容对象存储 (端口 9000)
-```
+├── qdrant    
 
 ---
 
