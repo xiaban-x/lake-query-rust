@@ -11,6 +11,7 @@ path = "src/main.rs"
 default = ["doc-parse"]
 doc-parse = ["lake-ingest/doc-parse"]
 ocr = ["lake-ingest/ocr"]
+imap = ["lake-ingest/imap"]
 
 [dependencies]
 lake-core = { workspace = true }

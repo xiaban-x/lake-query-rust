@@ -7,6 +7,7 @@ edition.workspace = true
 default = ["doc-parse"]
 doc-parse = ["dep:pdf-extract", "dep:docx-rs"]
 ocr = ["dep:image", "dep:leptess"]
+imap = ["dep:native-tls", "dep:tokio-native-tls", "dep:mailparse"]
 
 [dependencies]
 lake-core = { workspace = true }
@@ -29,6 +30,11 @@ docx-rs = { workspace = true, optional = true }
 # Image processing & OCR (Phase 2, optional)
 image = { workspace = true, optional = true }
 leptess = { workspace = true, optional = true }
+
+# Email / IMAP (Phase 2, optional) — 自己实现的极简 IMAP 客户端，不依赖 async-imap
+native-tls = { workspace = true, optional = true }
+tokio-native-tls = { workspace = true, optional = true }
+mailparse = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

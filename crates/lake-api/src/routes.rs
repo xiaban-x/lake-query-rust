@@ -42,6 +42,11 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         router = router.route("/api/sources/image", post(handlers::ingest_image));
     }
 
+    #[cfg(feature = "imap")]
+    {
+        router = router.route("/api/sources/email", post(handlers::ingest_email));
+    }
+
     router
         .with_state(state)
         .layer(CorsLayer::permissive())

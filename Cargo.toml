@@ -69,6 +69,12 @@ docx-rs = "0.4"
 image = "0.25"
 leptess = "0.14"
 
+# Email / IMAP (Phase 2)
+async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
+native-tls = "0.2"
+tokio-native-tls = "0.3"
+mailparse = "0.16"
+
 # Internal crates
 lake-core = { path = "crates/lake-core" }
 lake-storage = { path = "crates/lake-storage" }

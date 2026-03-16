@@ -34,7 +34,7 @@ impl EmbeddingPipeline {
             chunker: TextChunker::default(),
             embedding,
             store,
-            batch_size: 32,
+            batch_size: 4,
         }
     }
 
@@ -63,6 +63,7 @@ impl EmbeddingPipeline {
         let start = std::time::Instant::now();
 
         // 1. 文本分段
+        info!("Chunking text: {} bytes, {} chars", text.len(), text.chars().count());
         let chunks = self.chunker.chunk(text);
         let total_chunks = chunks.len();
         info!(
@@ -79,8 +80,10 @@ impl EmbeddingPipeline {
         }
 
         // 2. 按批次处理
+        let total_batches = (total_chunks + self.batch_size - 1) / self.batch_size;
         let mut vectors_written = 0;
-        for batch_chunks in chunks.chunks(self.batch_size) {
+        for (batch_idx, batch_chunks) in chunks.chunks(self.batch_size).enumerate() {
+            info!("Processing batch {}/{} ({} chunks)", batch_idx + 1, total_batches, batch_chunks.len());
             let texts: Vec<String> = batch_chunks.iter().map(|c| c.text.clone()).collect();
 
             // 3. 批量生成 Embedding

@@ -821,3 +821,208 @@ pub async fn ai_status(
         })
     }
 }
+
+// ========== 邮件导入 (阶段二, 需要 imap feature) ==========
+
+#[cfg(feature = "imap")]
+mod mail_handlers {
+    use super::*;
+    use lake_ingest::{ImapConfig, MailIngester};
+
+    #[derive(Deserialize)]
+    pub struct MailIngestRequest {
+        /// IMAP 服务器地址
+        pub host: String,
+        /// IMAP 端口 (默认 993)
+        #[serde(default = "default_imap_port")]
+        pub port: u16,
+        /// 用户名/邮箱
+        pub username: String,
+        /// 密码或应用专用密码
+        pub password: String,
+        /// 是否使用 TLS (默认 true)
+        #[serde(default = "default_tls")]
+        pub use_tls: bool,
+        /// 数据源名称（可选，默认使用 username）
+        pub source_name: Option<String>,
+        /// 邮箱文件夹 (默认 "INBOX")
+        #[serde(default = "default_mailbox")]
+        pub mailbox: String,
+        /// 最大拉取邮件数 (默认 50)
+        #[serde(default = "default_max_emails")]
+        pub max_emails: u32,
+        /// IMAP 搜索条件 (默认 "ALL")
+        #[serde(default = "default_search_query")]
+        pub search_query: String,
+    }
+
+    fn default_imap_port() -> u16 { 993 }
+    fn default_tls() -> bool { true }
+    fn default_mailbox() -> String { "INBOX".to_string() }
+    fn default_max_emails() -> u32 { 50 }
+    fn default_search_query() -> String { "ALL".to_string() }
+
+    #[derive(Serialize)]
+    pub struct MailIngestResponse {
+        pub source_name: String,
+        pub mailbox: String,
+        pub total_found: usize,
+        pub parsed_count: usize,
+        pub failed_count: usize,
+        pub vectorized_count: usize,
+        pub message: String,
+    }
+
+    pub async fn ingest_email(
+        State(state): State<Arc<AppState>>,
+        Json(request): Json<MailIngestRequest>,
+    ) -> Result<Json<ApiResponse<MailIngestResponse>>, (StatusCode, Json<ApiResponse<MailIngestResponse>>)>
+    {
+        // 验证必填字段
+        if request.host.is_empty() || request.username.is_empty() || request.password.is_empty() {
+            return Err(api_bad_request(
+                "host, username, and password are required".to_string(),
+            ));
+        }
+
+        let source_name = request
+            .source_name
+            .clone()
+            .unwrap_or_else(|| request.username.clone());
+
+        // 构建 IMAP 配置
+        let config = ImapConfig {
+            host: request.host.clone(),
+            port: request.port,
+            username: request.username.clone(),
+            password: request.password,
+            use_tls: request.use_tls,
+            mailbox: request.mailbox.clone(),
+            max_emails: request.max_emails,
+            search_query: request.search_query.clone(),
+        };
+
+        info!(
+            "Email ingest request: host={}, user={}, mailbox={}, max={}",
+            config.host, config.username, config.mailbox, config.max_emails
+        );
+
+        // 1. 拉取邮件
+        let fetch_result = match MailIngester::fetch_emails(&config).await {
+            Ok(r) => r,
+            Err(e) => {
+                error!("Email fetch failed: {:#}", e);
+                return Err(api_error(format!("Email fetch failed: {:#}", e)));
+            }
+        };
+
+        if fetch_result.emails.is_empty() {
+            return Ok(ApiResponse::ok(MailIngestResponse {
+                source_name: source_name.clone(),
+                mailbox: fetch_result.mailbox,
+                total_found: fetch_result.total_found,
+                parsed_count: 0,
+                failed_count: fetch_result.failed_count,
+                vectorized_count: 0,
+                message: "No emails found matching search criteria".to_string(),
+            }));
+        }
+
+        // 2. 注册元数据
+        let meta = MailIngester::create_metadata(
+            &source_name,
+            fetch_result.parsed_count as u64,
+        );
+        if let Err(e) = state.catalog.register_source(&meta) {
+            return Err(api_error(format!("Failed to register source: {}", e)));
+        }
+
+        // 3. 将每封邮件向量化（带超时保护，避免 Embedding API 不可用时整个请求卡死）
+        let mut vectorized_count = 0;
+        if let Some(pipeline) = &state.embedding_pipeline {
+            info!("Starting email vectorization for {} emails...", fetch_result.emails.len());
+            let vectorize_timeout = std::time::Duration::from_secs(60);
+            let vectorize_future = async {
+                let mut count = 0usize;
+                for (idx, email) in fetch_result.emails.iter().enumerate() {
+                    info!("[vectorize {}/{}] Processing: {}", idx + 1, fetch_result.emails.len(), email.subject);
+                    let searchable_text = MailIngester::email_to_searchable_text(email);
+
+                    if searchable_text.trim().is_empty() {
+                        info!("[vectorize {}/{}] Skipped (empty text)", idx + 1, fetch_result.emails.len());
+                        continue;
+                    }
+
+                    let email_metadata = serde_json::json!({
+                        "message_id": email.message_id,
+                        "from": email.from,
+                        "to": email.to,
+                        "subject": email.subject,
+                        "date": email.date,
+                        "attachments": email.attachments,
+                    });
+
+                    match pipeline
+                        .process_text(
+                            &searchable_text,
+                            &meta.id,
+                            "email",
+                            "",
+                            &format!("{} - {}", source_name, email.subject),
+                            &email_metadata.to_string(),
+                        )
+                        .await
+                    {
+                        Ok(result) => {
+                            info!("[vectorize {}/{}] OK: {} vectors written", idx + 1, fetch_result.emails.len(), result.vectors_written);
+                            count += result.vectors_written;
+                        }
+                        Err(e) => {
+                            error!(
+                                "[vectorize {}/{}] Failed to vectorize email '{}': {}",
+                                idx + 1, fetch_result.emails.len(), email.subject, e
+                            );
+                        }
+                    }
+                }
+                count
+            };
+
+            match tokio::time::timeout(vectorize_timeout, vectorize_future).await {
+                Ok(count) => {
+                    vectorized_count = count;
+                    info!("Email vectorization complete: {} vectors written", count);
+                }
+                Err(_) => {
+                    error!(
+                        "Email vectorization timed out after {}s — emails are registered but not vectorized",
+                        vectorize_timeout.as_secs()
+                    );
+                }
+            }
+        } else {
+            info!("Embedding pipeline not available, emails registered without vectors");
+        }
+
+        info!(
+            "Email ingest complete: {} ({} parsed, {} vectorized)",
+            source_name, fetch_result.parsed_count, vectorized_count
+        );
+
+        Ok(ApiResponse::ok(MailIngestResponse {
+            source_name: source_name.clone(),
+            mailbox: fetch_result.mailbox,
+            total_found: fetch_result.total_found,
+            parsed_count: fetch_result.parsed_count,
+            failed_count: fetch_result.failed_count,
+            vectorized_count,
+            message: format!(
+                "Successfully fetched {} emails from '{}', {} vectorized",
+                fetch_result.parsed_count, source_name, vectorized_count
+            ),
+        }))
+    }
+}
+
+#[cfg(feature = "imap")]
+pub use mail_handlers::ingest_email;

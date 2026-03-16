@@ -150,6 +150,7 @@ async fn main() -> Result<()> {
     info!("   POST /api/sources/text      - Import text + vectorize [Phase 2]");
     info!("   POST /api/sources/document  - Import document (PDF/Word/TXT) [Phase 2]");
     info!("   POST /api/sources/image     - Import image with OCR [Phase 2]");
+    info!("   POST /api/sources/email     - Import emails via IMAP [Phase 2]");
     info!("   DELETE /api/sources/{{name}}  - Remove data source");
     info!("   POST /api/search            - Semantic search [Phase 2]");
     info!("   GET  /api/vector/status     - Vector engine status [Phase 2]");

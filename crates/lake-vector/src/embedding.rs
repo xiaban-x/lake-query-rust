@@ -252,8 +252,13 @@ impl ApiEmbeddingProvider {
             "API Embedding provider initialized: model={}, base_url={}",
             model, base_url
         );
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client: reqwest::Client::new(),
+            client,
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
             model: model.to_string(),
@@ -319,7 +324,9 @@ impl EmbeddingProvider for ApiEmbeddingProvider {
     }
 
     async fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        // API 通常支持批量请求
+        let url = format!("{}/embeddings", self.base_url);
+        info!("embed_batch: sending {} texts to {}", texts.len(), url);
+
         let request = EmbeddingRequest {
             model: self.model.clone(),
             input: texts.to_vec(),
@@ -327,7 +334,7 @@ impl EmbeddingProvider for ApiEmbeddingProvider {
 
         let mut req = self
             .client
-            .post(format!("{}/embeddings", self.base_url))
+            .post(&url)
             .header("Content-Type", "application/json");
 
         if !self.api_key.is_empty() {
@@ -340,6 +347,8 @@ impl EmbeddingProvider for ApiEmbeddingProvider {
             .await
             .context("Failed to send batch embedding request")?;
 
+        info!("embed_batch: got response status={}", response.status());
+
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -347,6 +356,7 @@ impl EmbeddingProvider for ApiEmbeddingProvider {
         }
 
         let result: EmbeddingResponse = response.json().await?;
+        info!("embed_batch: received {} embeddings", result.data.len());
         Ok(result.data.into_iter().map(|d| d.embedding).collect())
     }
 
