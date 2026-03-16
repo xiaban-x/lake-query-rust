@@ -1,0 +1,209 @@
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "";
+
+// ── Generic response wrapper ────────────────────────────────────────────────
+export interface ApiResponse<T> {
+  success: boolean;
+  data?: T;
+  error?: string;
+}
+
+// ── Health ────────────────────────────────────────────────────────────────────
+export interface HealthResponse {
+  status: string;
+  version: string;
+}
+
+// ── Sources ──────────────────────────────────────────────────────────────────
+export interface ColumnInfo {
+  name: string;
+  data_type: string;
+  nullable: boolean;
+}
+
+export interface Source {
+  id: string;
+  table_name: string;
+  source_type: string;
+  file_path: string;
+  row_count: number;
+  file_size_bytes: number;
+  columns: ColumnInfo[];
+  created_at: string;
+}
+
+export interface SourceListResponse {
+  sources: Source[];
+  total: number;
+}
+
+export interface IngestRequest {
+  file_path: string;
+  table_name?: string;
+}
+
+export interface IngestResponse {
+  table_name: string;
+  row_count: number;
+  columns: ColumnInfo[];
+  message: string;
+}
+
+export interface RemoveResponse {
+  message: string;
+}
+
+// ── Query ────────────────────────────────────────────────────────────────────
+export interface QueryRequest {
+  sql: string;
+  limit?: number;
+}
+
+export interface QueryResponse {
+  columns: string[];
+  rows: Record<string, unknown>[];
+  row_count: number;
+  elapsed_ms: number;
+}
+
+// ── Tables ───────────────────────────────────────────────────────────────────
+export interface TablesResponse {
+  tables: string[];
+}
+
+// ── Vector / Semantic search ─────────────────────────────────────────────────
+export interface SearchRequest {
+  query: string;
+  top_k?: number;
+  source_type?: string;
+  threshold?: number;
+}
+
+export interface SearchHit {
+  id: string;
+  score: number;
+  text: string;
+  source_id: string;
+  source_type: string;
+  file_path: string;
+  title: string;
+  chunk_index: number;
+  metadata: string;
+}
+
+export interface SearchResult {
+  hits: SearchHit[];
+  total: number;
+  elapsed_ms: number;
+}
+
+export interface VectorStatusResponse {
+  available: boolean;
+  embedding_provider: string;
+  vector_count: number | null;
+}
+
+// ── Text ingest ──────────────────────────────────────────────────────────────
+export interface TextIngestRequest {
+  text: string;
+  source_name: string;
+  source_type?: string;
+  metadata?: string;
+}
+
+export interface TextIngestResponse {
+  source_name: string;
+  source_type: string;
+  text_length: number;
+  chunks: number;
+  vectors_written: number;
+  message: string;
+}
+
+// ── AI query ─────────────────────────────────────────────────────────────────
+export interface AiQueryRequest {
+  query: string;
+}
+
+export interface AiQueryResponse {
+  query: string;
+  action: unknown;
+  summary: string;
+  elapsed_ms: number;
+  tokens_used: number | null;
+}
+
+export interface AiStatusResponse {
+  available: boolean;
+  llm_provider: string;
+  llm_model: string;
+  vector_search_available: boolean;
+}
+
+// ── API functions ────────────────────────────────────────────────────────────
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...init?.headers },
+  });
+  const json = await res.json();
+  // /health returns raw object, others return ApiResponse wrapper
+  if (json.success === undefined) return json as T;
+  if (!json.success) throw new Error(json.error || "Unknown API error");
+  return json.data as T;
+}
+
+// Health
+export const getHealth = () => request<HealthResponse>("/health");
+
+// Sources
+export const listSources = () => request<SourceListResponse>("/api/sources");
+export const ingestCsv = (body: IngestRequest) =>
+  request<IngestResponse>("/api/sources/csv", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+export const ingestJson = (body: IngestRequest) =>
+  request<IngestResponse>("/api/sources/json", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+export const removeSource = (tableName: string) =>
+  request<RemoveResponse>(`/api/sources/${encodeURIComponent(tableName)}`, {
+    method: "DELETE",
+  });
+
+// Query
+export const executeQuery = (body: QueryRequest) =>
+  request<QueryResponse>("/api/query", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+// Tables
+export const listTables = () => request<TablesResponse>("/api/tables");
+
+// Vector
+export const semanticSearch = (body: SearchRequest) =>
+  request<SearchResult>("/api/search", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+export const getVectorStatus = () =>
+  request<VectorStatusResponse>("/api/vector/status");
+
+// Text ingest
+export const ingestText = (body: TextIngestRequest) =>
+  request<TextIngestResponse>("/api/sources/text", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+// AI
+export const aiQuery = (body: AiQueryRequest) =>
+  request<AiQueryResponse>("/api/ai/query", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+export const getAiStatus = () =>
+  request<AiStatusResponse>("/api/ai/status");
