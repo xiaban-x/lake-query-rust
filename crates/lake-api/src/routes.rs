@@ -24,6 +24,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/search", post(handlers::semantic_search))
         // 向量状态 (阶段二)
         .route("/api/vector/status", get(handlers::vector_status))
+        // AI 自然语言查询 (阶段三)
+        .route("/api/ai/query", post(handlers::ai_query))
+        // AI 状态 (阶段三)
+        .route("/api/ai/status", get(handlers::ai_status))
         // 表信息
         .route("/api/tables", get(handlers::list_tables));
 

@@ -2498,6 +2498,7 @@ dependencies = [
  "lake-core",
  "lake-engine",
  "lake-ingest",
+ "lake-planner",
  "lake-storage",
  "lake-vector",
  "serde",
@@ -2557,6 +2558,26 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "lake-planner"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "lake-core",
+ "lake-engine",
+ "lake-storage",
+ "lake-vector",
+ "reqwest",
+ "serde",
+ "serde_json",
  "thiserror 2.0.18",
  "tokio",
  "tracing",

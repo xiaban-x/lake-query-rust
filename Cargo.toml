@@ -6,6 +6,7 @@ members = [
     "crates/lake-api",
     "crates/lake-ingest",
     "crates/lake-vector",
+    "crates/lake-planner",
 ]
 resolver = "2"
 
@@ -75,3 +76,4 @@ lake-engine = { path = "crates/lake-engine" }
 lake-api = { path = "crates/lake-api" }
 lake-ingest = { path = "crates/lake-ingest" }
 lake-vector = { path = "crates/lake-vector" }
+lake-planner = { path = "crates/lake-planner" }

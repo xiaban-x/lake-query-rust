@@ -1,4 +1,5 @@
 use lake_engine::LakeQueryEngine;
+use lake_planner::AiPlanner;
 use lake_storage::{LocalFileStore, MetadataCatalog};
 use lake_vector::{EmbeddingPipeline, VectorSearchEngine};
 use std::sync::Arc;
@@ -13,6 +14,8 @@ pub struct AppState {
     pub vector_search: Option<Arc<VectorSearchEngine>>,
     /// Embedding 管道 (阶段二，可选)
     pub embedding_pipeline: Option<Arc<EmbeddingPipeline>>,
+    /// AI 查询规划器 (阶段三，可选 — 需要 LLM API 可用)
+    pub ai_planner: Option<Arc<AiPlanner>>,
 }
 
 impl AppState {
@@ -27,6 +30,7 @@ impl AppState {
             file_store: Arc::new(file_store),
             vector_search: None,
             embedding_pipeline: None,
+            ai_planner: None,
         }
     }
 
@@ -38,6 +42,12 @@ impl AppState {
     ) -> Self {
         self.vector_search = Some(Arc::new(search));
         self.embedding_pipeline = Some(Arc::new(pipeline));
+        self
+    }
+
+    /// 设置 AI 查询规划器
+    pub fn with_ai_planner(mut self, planner: AiPlanner) -> Self {
+        self.ai_planner = Some(Arc::new(planner));
         self
     }
 }

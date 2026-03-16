@@ -728,3 +728,95 @@ pub async fn vector_status(
         })
     }
 }
+
+// ========== AI 自然语言查询 (阶段三) ==========
+
+#[derive(Deserialize)]
+pub struct AiQueryRequest {
+    /// 用户的自然语言查询
+    pub query: String,
+}
+
+#[derive(Serialize)]
+pub struct AiQueryResponse {
+    /// 原始查询
+    pub query: String,
+    /// AI 选择的执行动作
+    pub action: serde_json::Value,
+    /// AI 对结果的自然语言总结
+    pub summary: String,
+    /// 总耗时
+    pub elapsed_ms: u64,
+    /// 使用的 token 数
+    pub tokens_used: Option<u32>,
+}
+
+pub async fn ai_query(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<AiQueryRequest>,
+) -> Result<Json<ApiResponse<AiQueryResponse>>, (StatusCode, Json<ApiResponse<AiQueryResponse>>)>
+{
+    let planner = match &state.ai_planner {
+        Some(p) => p,
+        None => {
+            return Err(api_error(
+                "AI query is not available. Set LLM_API_KEY and LLM_API_URL to enable.".to_string(),
+            ));
+        }
+    };
+
+    if request.query.trim().is_empty() {
+        return Err(api_bad_request("Query cannot be empty".to_string()));
+    }
+
+    info!("AI query request: '{}'", request.query);
+
+    match planner.query(&request.query).await {
+        Ok(result) => {
+            // 将 PlannerAction 序列化为 JSON Value
+            let action_value = serde_json::to_value(&result.action).unwrap_or_default();
+
+            Ok(ApiResponse::ok(AiQueryResponse {
+                query: result.query,
+                action: action_value,
+                summary: result.summary,
+                elapsed_ms: result.elapsed_ms,
+                tokens_used: result.tokens_used,
+            }))
+        }
+        Err(e) => {
+            error!("AI query failed: {}", e);
+            Err(api_error(format!("AI query failed: {}", e)))
+        }
+    }
+}
+
+// ========== AI 状态 (阶段三) ==========
+
+#[derive(Serialize)]
+pub struct AiStatusResponse {
+    pub available: bool,
+    pub llm_provider: Option<String>,
+    pub llm_model: Option<String>,
+    pub vector_search_available: bool,
+}
+
+pub async fn ai_status(
+    State(state): State<Arc<AppState>>,
+) -> Json<ApiResponse<AiStatusResponse>> {
+    if let Some(planner) = &state.ai_planner {
+        ApiResponse::ok(AiStatusResponse {
+            available: true,
+            llm_provider: Some(planner.llm_name().to_string()),
+            llm_model: Some(planner.llm_model().to_string()),
+            vector_search_available: planner.has_vector_search(),
+        })
+    } else {
+        ApiResponse::ok(AiStatusResponse {
+            available: false,
+            llm_provider: None,
+            llm_model: None,
+            vector_search_available: state.vector_search.is_some(),
+        })
+    }
+}

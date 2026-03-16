@@ -1,6 +1,7 @@
 use anyhow::Result;
 use lake_api::{create_router, AppState};
 use lake_engine::LakeQueryEngine;
+use lake_planner::{AiPlanner, LlmConfig, OpenAiCompatibleClient, SchemaContext};
 use lake_storage::{LocalFileStore, MetadataCatalog};
 use lake_vector::{
     EmbeddingPipeline, MockEmbeddingProvider, QdrantVectorStore, VectorSearchEngine,
@@ -43,7 +44,7 @@ async fn main() -> Result<()> {
     engine.restore_from_catalog().await?;
 
     // 创建应用状态
-    let mut state = AppState::new(engine, catalog, file_store);
+    let mut state = AppState::new(engine, catalog.clone(), file_store);
 
     // ===== 阶段二：可选的向量搜索引擎初始化 =====
     // qdrant-client 使用 gRPC 通信，默认端口 6334（不是 HTTP 的 6333）
@@ -53,6 +54,8 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|d| d.parse().ok())
         .unwrap_or(256); // Mock 模式默认 256 维
+
+    let mut vector_search_for_planner: Option<Arc<VectorSearchEngine>> = None;
 
     match QdrantVectorStore::new(&qdrant_url, &collection_name, embedding_dim).await {
         Ok(store) => {
@@ -83,6 +86,9 @@ async fn main() -> Result<()> {
 
             state = state.with_vector(search, pipeline);
             info!("✅ Vector search engine initialized (Qdrant at {})", qdrant_url);
+
+            // 保存引用供 AI Planner 使用
+            vector_search_for_planner = state.vector_search.clone();
         }
         Err(e) => {
             warn!(
@@ -92,6 +98,34 @@ async fn main() -> Result<()> {
             warn!("   Structured data queries (CSV/JSON) will still work.");
             warn!("   To enable vector search, start Qdrant: docker run -p 6333:6333 qdrant/qdrant");
         }
+    }
+
+    // ===== 阶段三：可选的 AI 查询规划器初始化 =====
+    let llm_api_url = std::env::var("LLM_API_URL").ok();
+    let llm_api_key = std::env::var("LLM_API_KEY").ok();
+
+    if llm_api_url.is_some() || llm_api_key.is_some() {
+        let config = LlmConfig::from_env();
+        info!(
+            "Initializing AI Planner: model={}, base_url={}",
+            config.model, config.base_url
+        );
+
+        let llm_client = Arc::new(OpenAiCompatibleClient::new(config));
+        let schema_ctx = SchemaContext::new(catalog.clone());
+
+        let planner = AiPlanner::new(
+            llm_client,
+            schema_ctx,
+            state.engine.clone(),
+            vector_search_for_planner,
+        );
+
+        state = state.with_ai_planner(planner);
+        info!("✅ AI Planner initialized");
+    } else {
+        warn!("⚠️  AI query unavailable (set LLM_API_URL and/or LLM_API_KEY to enable)");
+        warn!("   Example: LLM_API_URL='https://api.moonshot.cn/v1' LLM_API_KEY='sk-xxx'");
     }
 
     let state = Arc::new(state);
@@ -119,6 +153,8 @@ async fn main() -> Result<()> {
     info!("   DELETE /api/sources/{{name}}  - Remove data source");
     info!("   POST /api/search            - Semantic search [Phase 2]");
     info!("   GET  /api/vector/status     - Vector engine status [Phase 2]");
+    info!("   POST /api/ai/query          - AI natural language query [Phase 3]");
+    info!("   GET  /api/ai/status         - AI planner status [Phase 3]");
     info!("   GET  /api/tables            - List registered tables");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
