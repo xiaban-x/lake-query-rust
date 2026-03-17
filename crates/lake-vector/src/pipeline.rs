@@ -93,8 +93,10 @@ impl EmbeddingPipeline {
             let ids: Vec<String> = batch_chunks
                 .iter()
                 .map(|c| {
-                    // 基于 source_id + chunk_index 生成确定性 UUID v5
-                    let name = format!("{}_{}", source_id, c.chunk_index);
+                    // 基于 source_id + title + chunk_index 生成确定性 UUID v5
+                    // title 用于区分同一 source 下的不同文档（如邮件），
+                    // 避免不同文档的相同 chunk_index 产生 UUID 冲突
+                    let name = format!("{}_{}_{}", source_id, title, c.chunk_index);
                     uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes()).to_string()
                 })
                 .collect();

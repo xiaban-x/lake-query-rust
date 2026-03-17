@@ -10,7 +10,7 @@ use lake_ingest::DocIngester;
 use lake_ingest::OcrIngester;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 // ========== 通用响应类型 ==========
 
@@ -337,9 +337,14 @@ pub async fn remove_source(
     Path(table_name): Path<String>,
 ) -> Result<Json<ApiResponse<RemoveResponse>>, (StatusCode, Json<ApiResponse<RemoveResponse>>)> {
     match state.catalog.remove_source(&table_name) {
-        Ok(true) => {
-            // Note: DataFusion 的 SessionContext 没有直接的 deregister 方法，
-            // 需要重建 engine。但阶段一我们简化处理：仅删除元数据，重启后不再加载。
+        Ok(Some(source_id)) => {
+            // 清理 Qdrant 中的向量（如果可用）
+            if let Some(pipeline) = &state.embedding_pipeline {
+                match pipeline.remove_source(&source_id).await {
+                    Ok(_) => info!("Removed vectors for source: {}", source_id),
+                    Err(e) => warn!("Failed to remove vectors for source {}: {}", source_id, e),
+                }
+            }
             info!("Removed data source: {}", table_name);
             Ok(ApiResponse::ok(RemoveResponse {
                 message: format!(
@@ -348,7 +353,7 @@ pub async fn remove_source(
                 ),
             }))
         }
-        Ok(false) => Err(api_bad_request(format!(
+        Ok(None) => Err(api_bad_request(format!(
             "Source '{}' not found",
             table_name
         ))),
@@ -1064,6 +1069,12 @@ mod mail_handlers {
                             idx + 1, fetch_result.emails.len(), email.subject, e
                         );
                     }
+                }
+
+                // 打印 searchable_text 的前 200 个字符，方便调试
+                if idx < 3 {
+                    let preview = searchable_text.chars().take(200).collect::<String>();
+                    info!("[vectorize {}/{}] searchable_text preview: {}", idx + 1, fetch_result.emails.len(), preview);
                 }
 
                 // 每处理一封更新一次任务状态

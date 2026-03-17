@@ -99,6 +99,9 @@ impl QdrantVectorStore {
             anyhow::bail!("ids, embeddings, payloads length mismatch");
         }
 
+        // 确保 collection 存在（防止运行期间被外部删除）
+        self.ensure_collection().await?;
+
         let points: Vec<PointStruct> = ids
             .iter()
             .zip(embeddings.iter())
@@ -137,6 +140,9 @@ impl QdrantVectorStore {
         top_k: u64,
         source_type_filter: Option<&str>,
     ) -> Result<Vec<SearchHit>> {
+        // 确保 collection 存在（防止运行期间被外部删除）
+        self.ensure_collection().await?;
+
         let mut builder = SearchPointsBuilder::new(
             &self.collection_name,
             query_vector,

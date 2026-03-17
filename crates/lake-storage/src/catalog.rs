@@ -184,7 +184,8 @@ impl MetadataCatalog {
     }
 
     /// 删除数据源
-    pub fn remove_source(&self, table_name: &str) -> Result<bool> {
+    /// 返回被删除的 source_id（如果存在），方便调用者清理关联的向量
+    pub fn remove_source(&self, table_name: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
 
         // 先获取 source_id
@@ -199,10 +200,10 @@ impl MetadataCatalog {
         if let Some(id) = source_id {
             conn.execute("DELETE FROM column_schemas WHERE source_id = ?1", params![id])?;
             conn.execute("DELETE FROM data_sources WHERE id = ?1", params![id])?;
-            info!("Removed data source: {}", table_name);
-            Ok(true)
+            info!("Removed data source: {} (id={})", table_name, id);
+            Ok(Some(id))
         } else {
-            Ok(false)
+            Ok(None)
         }
     }
 
