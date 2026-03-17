@@ -230,8 +230,15 @@ function HitCard({
             </button>
           )}
 
-          {/* Source info */}
+          {/* Vector ID */}
           <div className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
+            <span className="font-mono text-primary/70" title="向量 UUID (Qdrant Point ID)">
+              ID: {hit.id}
+            </span>
+          </div>
+
+          {/* Source info */}
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
             <FileText size={12} />
             <span className="truncate font-mono">{hit.file_path || hit.source_id}</span>
           </div>
