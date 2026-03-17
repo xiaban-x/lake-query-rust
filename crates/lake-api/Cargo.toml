@@ -8,7 +8,7 @@ name = "lake-server"
 path = "src/main.rs"
 
 [features]
-default = ["doc-parse"]
+default = ["doc-parse", "imap"]
 doc-parse = ["lake-ingest/doc-parse"]
 ocr = ["lake-ingest/ocr"]
 imap = ["lake-ingest/imap"]
@@ -24,6 +24,7 @@ dotenvy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+chrono = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }

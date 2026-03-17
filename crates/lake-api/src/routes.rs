@@ -44,7 +44,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
 
     #[cfg(feature = "imap")]
     {
-        router = router.route("/api/sources/email", post(handlers::ingest_email));
+        router = router
+            .route("/api/sources/email", post(handlers::ingest_email))
+            .route("/api/sources/ingest-status/{task_id}", get(handlers::get_ingest_status))
+            .route("/api/sources/{table_name}/ingest-status", get(handlers::get_source_ingest_status));
     }
 
     router

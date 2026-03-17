@@ -102,6 +102,41 @@ export interface VectorStatusResponse {
   vector_count: number | null;
 }
 
+// ── Email ingest (IMAP) ──────────────────────────────────────────────────────
+export interface MailIngestRequest {
+  host: string;
+  username: string;
+  password: string;
+  mailbox?: string;
+  source_name: string;
+  max_emails?: number;
+  search_since?: string;
+}
+
+export interface MailIngestResponse {
+  task_id: string;
+  source_name: string;
+  message: string;
+}
+
+export type IngestTaskStatus = "pending" | "running" | "completed" | "failed";
+
+export interface IngestTask {
+  id: string;
+  source_name: string;
+  status: IngestTaskStatus;
+  total_found: number;
+  parsed_count: number;
+  vectorized_count: number;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IngestTaskStatusResponse {
+  task: IngestTask;
+}
+
 // ── Text ingest ──────────────────────────────────────────────────────────────
 export interface TextIngestRequest {
   text: string;
@@ -198,6 +233,20 @@ export const ingestText = (body: TextIngestRequest) =>
     method: "POST",
     body: JSON.stringify(body),
   });
+
+// Email ingest (IMAP)
+export const ingestEmail = (body: MailIngestRequest) =>
+  request<MailIngestResponse>("/api/sources/email", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+// Email ingest status polling
+export const getIngestStatus = (taskId: string) =>
+  request<IngestTaskStatusResponse>(`/api/sources/ingest-status/${taskId}`);
+
+export const getSourceIngestStatus = (sourceName: string) =>
+  request<IngestTaskStatusResponse>(`/api/sources/${encodeURIComponent(sourceName)}/ingest-status`);
 
 // AI
 export const aiQuery = (body: AiQueryRequest) =>

@@ -11,14 +11,18 @@ import {
   ChevronDown,
   ChevronRight,
   Loader2,
+  Mail,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
   listSources,
   ingestCsv,
   ingestJson,
+  ingestEmail,
+  getSourceIngestStatus,
   removeSource,
   type Source,
+  type IngestTask,
 } from "@/lib/api";
 import { cn, formatBytes, formatDate } from "@/lib/utils";
 
@@ -27,10 +31,19 @@ export default function SourcesPage() {
   const [loading, setLoading] = useState(true);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showImport, setShowImport] = useState(false);
-  const [importType, setImportType] = useState<"csv" | "json">("csv");
+  const [importType, setImportType] = useState<"csv" | "json" | "email">("csv");
   const [filePath, setFilePath] = useState("");
   const [tableName, setTableName] = useState("");
+  // Email import fields
+  const [emailHost, setEmailHost] = useState("");
+  const [emailUser, setEmailUser] = useState("");
+  const [emailPassword, setEmailPassword] = useState("");
+  const [emailMailbox, setEmailMailbox] = useState("INBOX");
+  const [emailMax, setEmailMax] = useState(50);
   const [importing, setImporting] = useState(false);
+  // Email import polling state
+  const [emailTask, setEmailTask] = useState<IngestTask | null>(null);
+  const [emailPolling, setEmailPolling] = useState(false);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -66,22 +79,85 @@ export default function SourcesPage() {
   };
 
   const handleImport = async () => {
-    if (!filePath.trim()) {
-      toast.error("请输入文件路径");
-      return;
-    }
     setImporting(true);
     try {
-      const body = {
-        file_path: filePath.trim(),
-        ...(tableName.trim() && { table_name: tableName.trim() }),
-      };
-      const res = importType === "csv" ? await ingestCsv(body) : await ingestJson(body);
-      toast.success(res.message);
-      setFilePath("");
-      setTableName("");
-      setShowImport(false);
-      refresh();
+      if (importType === "email") {
+        // Email import - async with polling
+        if (!emailHost.trim() || !emailUser.trim() || !emailPassword.trim() || !tableName.trim()) {
+          toast.error("请填写所有必填字段（服务器、用户名、密码、表名）");
+          setImporting(false);
+          return;
+        }
+        const res = await ingestEmail({
+          host: emailHost.trim(),
+          username: emailUser.trim(),
+          password: emailPassword.trim(),
+          mailbox: emailMailbox.trim() || "INBOX",
+          source_name: tableName.trim(),
+          max_emails: emailMax,
+        });
+        toast.success("邮件导入已启动，正在后台处理...");
+        
+        // Start polling
+        setEmailPolling(true);
+        const sourceName = tableName.trim();
+        
+        // Reset form
+        setFilePath("");
+        setTableName("");
+        setEmailHost("");
+        setEmailUser("");
+        setEmailPassword("");
+        setEmailMailbox("INBOX");
+        setEmailMax(50);
+        setShowImport(false);
+        
+        // Polling function
+        const pollStatus = async () => {
+          try {
+            const statusRes = await getSourceIngestStatus(sourceName);
+            setEmailTask(statusRes.task);
+            
+            if (statusRes.task.status === "completed") {
+              setEmailPolling(false);
+              toast.success(`邮件导入完成：${statusRes.task.parsed_count} 封已处理，${statusRes.task.vectorized_count} 个向量`);
+              refresh();
+            } else if (statusRes.task.status === "failed") {
+              setEmailPolling(false);
+              toast.error(`导入失败: ${statusRes.task.error}`);
+              refresh();
+            } else {
+              // Continue polling
+              setTimeout(pollStatus, 2000);
+            }
+          } catch (e) {
+            console.error("Polling error:", e);
+            setTimeout(pollStatus, 2000);
+          }
+        };
+        
+        pollStatus();
+        setImporting(false);
+        return;
+      } else {
+        // CSV/JSON import
+        if (!filePath.trim()) {
+          toast.error("请输入文件路径");
+          setImporting(false);
+          return;
+        }
+        const body = {
+          file_path: filePath.trim(),
+          ...(tableName.trim() && { table_name: tableName.trim() }),
+        };
+        const res = importType === "csv" ? await ingestCsv(body) : await ingestJson(body);
+        toast.success(res.message);
+        // Reset form
+        setFilePath("");
+        setTableName("");
+        setShowImport(false);
+        refresh();
+      }
     } catch (e) {
       toast.error("导入失败", { description: String(e) });
     } finally {
@@ -102,7 +178,7 @@ export default function SourcesPage() {
         <div>
           <h1 className="text-2xl font-bold">数据源管理</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            管理已导入的 CSV、JSON 数据表
+            管理已导入的 CSV、JSON、邮件数据源
           </p>
         </div>
         <div className="flex gap-2">
@@ -137,7 +213,7 @@ export default function SourcesPage() {
                 <button
                   onClick={() => setImportType("csv")}
                   className={cn(
-                    "flex-1 rounded-l-lg px-3 py-2 text-sm font-medium transition-colors",
+                    "flex-1 rounded-l-lg px-2 py-2 text-xs font-medium transition-colors",
                     importType === "csv"
                       ? "bg-primary text-primary-foreground"
                       : "hover:bg-muted"
@@ -148,7 +224,7 @@ export default function SourcesPage() {
                 <button
                   onClick={() => setImportType("json")}
                   className={cn(
-                    "flex-1 rounded-r-lg px-3 py-2 text-sm font-medium transition-colors",
+                    "flex-1 px-2 py-2 text-xs font-medium transition-colors",
                     importType === "json"
                       ? "bg-primary text-primary-foreground"
                       : "hover:bg-muted"
@@ -156,36 +232,123 @@ export default function SourcesPage() {
                 >
                   JSON
                 </button>
+                <button
+                  onClick={() => setImportType("email")}
+                  className={cn(
+                    "flex-1 rounded-r-lg px-2 py-2 text-xs font-medium transition-colors flex items-center justify-center gap-1",
+                    importType === "email"
+                      ? "bg-primary text-primary-foreground"
+                      : "hover:bg-muted"
+                  )}
+                >
+                  <Mail size={12} />
+                  邮件
+                </button>
               </div>
             </div>
 
-            {/* File path */}
-            <div className="sm:col-span-2">
-              <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
-                文件路径（服务器端绝对路径）
-              </label>
-              <input
-                type="text"
-                placeholder="/path/to/data.csv"
-                value={filePath}
-                onChange={(e) => setFilePath(e.target.value)}
-                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
-              />
-            </div>
+            {/* Conditional fields based on import type */}
+            {importType === "email" ? (
+              <>
+                {/* Email: IMAP server */}
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
+                    IMAP 服务器 *
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="imap.example.com"
+                    value={emailHost}
+                    onChange={(e) => setEmailHost(e.target.value)}
+                    className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+                {/* Email: username */}
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
+                    用户名 *
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="your@email.com"
+                    value={emailUser}
+                    onChange={(e) => setEmailUser(e.target.value)}
+                    className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+                {/* Email: password */}
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
+                    密码/App 密钥 *
+                  </label>
+                  <input
+                    type="password"
+                    placeholder="••••••••"
+                    value={emailPassword}
+                    onChange={(e) => setEmailPassword(e.target.value)}
+                    className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+                {/* Email: mailbox */}
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
+                    文件夹
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="INBOX"
+                    value={emailMailbox}
+                    onChange={(e) => setEmailMailbox(e.target.value)}
+                    className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                </div>
+              </>
+            ) : (
+              /* File path (CSV/JSON) */
+              <div className="sm:col-span-2">
+                <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
+                  文件路径（服务器端绝对路径）
+                </label>
+                <input
+                  type="text"
+                  placeholder="/path/to/data.csv"
+                  value={filePath}
+                  onChange={(e) => setFilePath(e.target.value)}
+                  className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm font-mono placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                />
+              </div>
+            )}
 
-            {/* Table name */}
+            {/* Table name (common for all types) */}
             <div>
               <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
-                表名（可选）
+                表名 {importType === "email" ? "*" : "（可选）"}
               </label>
               <input
                 type="text"
-                placeholder="自动从文件名推导"
+                placeholder={importType === "email" ? "my_emails" : "自动从文件名推导"}
                 value={tableName}
                 onChange={(e) => setTableName(e.target.value)}
                 className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
               />
             </div>
+
+            {/* Max emails (email only) */}
+            {importType === "email" && (
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-muted-foreground">
+                  最大邮件数
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={1000}
+                  value={emailMax}
+                  onChange={(e) => setEmailMax(parseInt(e.target.value) || 50)}
+                  className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+                />
+              </div>
+            )}
           </div>
 
           <div className="mt-4 flex justify-end gap-2">
@@ -204,6 +367,58 @@ export default function SourcesPage() {
               导入
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Email import progress */}
+      {emailTask && (
+        <div className="rounded-xl border border-primary/30 bg-primary/5 p-4 shadow-sm">
+          <div className="flex items-center justify-between mb-2">
+            <div className="flex items-center gap-2">
+              <Mail size={18} className="text-primary" />
+              <span className="font-medium">邮件导入进度</span>
+              <span className="text-xs text-muted-foreground">({emailTask.source_name})</span>
+            </div>
+            {emailPolling && <Loader2 size={14} className="animate-spin text-primary" />}
+          </div>
+          
+          <div className="flex items-center gap-2 mb-2">
+            <div className="flex-1 h-2 bg-muted rounded-full overflow-hidden">
+              <div 
+                className="h-full bg-primary transition-all duration-300"
+                style={{ 
+                  width: emailTask.status === 'completed' ? '100%' : 
+                         emailTask.status === 'failed' ? '100%' :
+                         `${Math.min(100, (emailTask.parsed_count / Math.max(1, emailTask.total_found)) * 100)}%` 
+                }}
+              />
+            </div>
+            <span className="text-xs text-muted-foreground whitespace-nowrap">
+              {emailTask.status === 'pending' && '等待中'}
+              {emailTask.status === 'running' && `处理中 ${emailTask.parsed_count}/${emailTask.total_found}`}
+              {emailTask.status === 'completed' && '完成'}
+              {emailTask.status === 'failed' && '失败'}
+            </span>
+          </div>
+          
+          <div className="flex gap-4 text-xs text-muted-foreground">
+            <span>发现: {emailTask.total_found}</span>
+            <span>已解析: {emailTask.parsed_count}</span>
+            <span>已向量化: {emailTask.vectorized_count}</span>
+          </div>
+          
+          {emailTask.status === 'failed' && emailTask.error && (
+            <p className="mt-2 text-xs text-destructive">{emailTask.error}</p>
+          )}
+          
+          {emailTask.status === 'completed' && (
+            <button
+              onClick={() => setEmailTask(null)}
+              className="mt-2 text-xs text-primary hover:underline"
+            >
+              关闭
+            </button>
+          )}
         </div>
       )}
 

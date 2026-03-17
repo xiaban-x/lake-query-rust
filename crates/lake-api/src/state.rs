@@ -2,8 +2,33 @@ use lake_engine::LakeQueryEngine;
 use lake_planner::AiPlanner;
 use lake_storage::{LocalFileStore, MetadataCatalog};
 use lake_vector::{EmbeddingPipeline, VectorSearchEngine};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use uuid::Uuid;
+
+/// 邮件导入任务状态
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestTask {
+    pub id: String,
+    pub source_name: String,
+    pub status: IngestTaskStatus,
+    pub total_found: usize,
+    pub parsed_count: usize,
+    pub vectorized_count: usize,
+    pub error: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum IngestTaskStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+}
 
 /// 应用全局状态
 pub struct AppState {
@@ -16,6 +41,8 @@ pub struct AppState {
     pub embedding_pipeline: Option<Arc<EmbeddingPipeline>>,
     /// AI 查询规划器 (阶段三，可选 — 需要 LLM API 可用)
     pub ai_planner: Option<Arc<AiPlanner>>,
+    /// 后台导入任务状态
+    pub ingest_tasks: Arc<RwLock<std::collections::HashMap<String, IngestTask>>>,
 }
 
 impl AppState {
@@ -31,6 +58,7 @@ impl AppState {
             vector_search: None,
             embedding_pipeline: None,
             ai_planner: None,
+            ingest_tasks: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
 

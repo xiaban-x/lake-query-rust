@@ -55,6 +55,17 @@ fn api_bad_request<T: Serialize>(msg: String) -> (StatusCode, Json<ApiResponse<T
     )
 }
 
+fn api_not_found<T: Serialize>(msg: String) -> (StatusCode, Json<ApiResponse<T>>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(ApiResponse {
+            success: false,
+            data: None,
+            error: Some(msg),
+        }),
+    )
+}
+
 // ========== 健康检查 ==========
 
 #[derive(Serialize)]
@@ -827,7 +838,9 @@ pub async fn ai_status(
 #[cfg(feature = "imap")]
 mod mail_handlers {
     use super::*;
+    use crate::state::{IngestTask, IngestTaskStatus};
     use lake_ingest::{ImapConfig, MailIngester};
+    use uuid::Uuid;
 
     #[derive(Deserialize)]
     pub struct MailIngestRequest {
@@ -864,13 +877,15 @@ mod mail_handlers {
 
     #[derive(Serialize)]
     pub struct MailIngestResponse {
+        pub task_id: String,
         pub source_name: String,
-        pub mailbox: String,
-        pub total_found: usize,
-        pub parsed_count: usize,
-        pub failed_count: usize,
-        pub vectorized_count: usize,
         pub message: String,
+    }
+
+    /// 查询导入任务状态
+    #[derive(Serialize)]
+    pub struct IngestTaskStatusResponse {
+        pub task: IngestTask,
     }
 
     pub async fn ingest_email(
@@ -889,6 +904,55 @@ mod mail_handlers {
             .source_name
             .clone()
             .unwrap_or_else(|| request.username.clone());
+
+        let task_id = Uuid::new_v4().to_string();
+        let task_id_clone = task_id.clone();
+        let source_name_clone = source_name.clone();
+
+        // 创建任务并立即返回
+        let now = chrono::Utc::now();
+        let task = IngestTask {
+            id: task_id.clone(),
+            source_name: source_name.clone(),
+            status: IngestTaskStatus::Pending,
+            total_found: 0,
+            parsed_count: 0,
+            vectorized_count: 0,
+            error: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // 存储任务
+        state.ingest_tasks.write().await.insert(task_id.clone(), task);
+
+        // 立即返回任务 ID，后台异步处理
+        let state_clone = state.clone();
+        tokio::spawn(async move {
+            let _ = process_email_ingest(state_clone, task_id_clone, request, source_name_clone).await;
+        });
+
+        Ok(ApiResponse::ok(MailIngestResponse {
+            task_id: task_id,
+            source_name: source_name,
+            message: "Email import started, use task_id to poll status".to_string(),
+        }))
+    }
+
+    /// 后台处理邮件导入
+    async fn process_email_ingest(
+        state: Arc<AppState>,
+        task_id: String,
+        request: MailIngestRequest,
+        source_name: String,
+    ) {
+        use lake_ingest::MailIngester;
+
+        // 更新任务状态为 Running
+        if let Some(task) = state.ingest_tasks.write().await.get_mut(&task_id) {
+            task.status = IngestTaskStatus::Running;
+            task.updated_at = chrono::Utc::now();
+        }
 
         // 构建 IMAP 配置
         let config = ImapConfig {
@@ -912,117 +976,151 @@ mod mail_handlers {
             Ok(r) => r,
             Err(e) => {
                 error!("Email fetch failed: {:#}", e);
-                return Err(api_error(format!("Email fetch failed: {:#}", e)));
+                // 更新任务状态为 Failed
+                if let Some(task) = state.ingest_tasks.write().await.get_mut(&task_id) {
+                    task.status = IngestTaskStatus::Failed;
+                    task.error = Some(format!("Email fetch failed: {}", e));
+                    task.updated_at = chrono::Utc::now();
+                }
+                return;
             }
         };
 
+        let parsed_count = fetch_result.parsed_count;
+
+        // 更新任务状态
+        if let Some(task) = state.ingest_tasks.write().await.get_mut(&task_id) {
+            task.total_found = fetch_result.total_found;
+            task.parsed_count = parsed_count;
+            task.updated_at = chrono::Utc::now();
+        }
+
         if fetch_result.emails.is_empty() {
-            return Ok(ApiResponse::ok(MailIngestResponse {
-                source_name: source_name.clone(),
-                mailbox: fetch_result.mailbox,
-                total_found: fetch_result.total_found,
-                parsed_count: 0,
-                failed_count: fetch_result.failed_count,
-                vectorized_count: 0,
-                message: "No emails found matching search criteria".to_string(),
-            }));
+            // 更新任务状态为 Completed
+            if let Some(task) = state.ingest_tasks.write().await.get_mut(&task_id) {
+                task.status = IngestTaskStatus::Completed;
+                task.updated_at = chrono::Utc::now();
+            }
+            return;
         }
 
         // 2. 注册元数据
         let meta = MailIngester::create_metadata(
             &source_name,
-            fetch_result.parsed_count as u64,
+            parsed_count as u64,
         );
         if let Err(e) = state.catalog.register_source(&meta) {
-            return Err(api_error(format!("Failed to register source: {}", e)));
+            if let Some(task) = state.ingest_tasks.write().await.get_mut(&task_id) {
+                task.status = IngestTaskStatus::Failed;
+                task.error = Some(format!("Failed to register source: {}", e));
+                task.updated_at = chrono::Utc::now();
+            }
+            return;
         }
 
-        // 3. 将每封邮件向量化（带超时保护，避免 Embedding API 不可用时整个请求卡死）
-        let mut vectorized_count = 0;
+        // 3. 将每封邮件向量化（带超时保护）
+        let mut vectorized_count = 0usize;
         if let Some(pipeline) = &state.embedding_pipeline {
             info!("Starting email vectorization for {} emails...", fetch_result.emails.len());
             let vectorize_timeout = std::time::Duration::from_secs(60);
-            let vectorize_future = async {
-                let mut count = 0usize;
-                for (idx, email) in fetch_result.emails.iter().enumerate() {
-                    info!("[vectorize {}/{}] Processing: {}", idx + 1, fetch_result.emails.len(), email.subject);
-                    let searchable_text = MailIngester::email_to_searchable_text(email);
 
-                    if searchable_text.trim().is_empty() {
-                        info!("[vectorize {}/{}] Skipped (empty text)", idx + 1, fetch_result.emails.len());
-                        continue;
+            // 不使用 timeout，让它后台慢慢跑
+            for (idx, email) in fetch_result.emails.iter().enumerate() {
+                info!("[vectorize {}/{}] Processing: {}", idx + 1, fetch_result.emails.len(), email.subject);
+                let searchable_text = MailIngester::email_to_searchable_text(email);
+
+                if searchable_text.trim().is_empty() {
+                    info!("[vectorize {}/{}] Skipped (empty text)", idx + 1, fetch_result.emails.len());
+                    continue;
+                }
+
+                let email_metadata = serde_json::json!({
+                    "message_id": email.message_id,
+                    "from": email.from,
+                    "to": email.to,
+                    "subject": email.subject,
+                    "date": email.date,
+                    "attachments": email.attachments,
+                });
+
+                match pipeline
+                    .process_text(
+                        &searchable_text,
+                        &meta.id,
+                        "email",
+                        "",
+                        &format!("{} - {}", source_name, email.subject),
+                        &email_metadata.to_string(),
+                    )
+                    .await
+                {
+                    Ok(result) => {
+                        info!("[vectorize {}/{}] OK: {} vectors written", idx + 1, fetch_result.emails.len(), result.vectors_written);
+                        vectorized_count += result.vectors_written;
                     }
-
-                    let email_metadata = serde_json::json!({
-                        "message_id": email.message_id,
-                        "from": email.from,
-                        "to": email.to,
-                        "subject": email.subject,
-                        "date": email.date,
-                        "attachments": email.attachments,
-                    });
-
-                    match pipeline
-                        .process_text(
-                            &searchable_text,
-                            &meta.id,
-                            "email",
-                            "",
-                            &format!("{} - {}", source_name, email.subject),
-                            &email_metadata.to_string(),
-                        )
-                        .await
-                    {
-                        Ok(result) => {
-                            info!("[vectorize {}/{}] OK: {} vectors written", idx + 1, fetch_result.emails.len(), result.vectors_written);
-                            count += result.vectors_written;
-                        }
-                        Err(e) => {
-                            error!(
-                                "[vectorize {}/{}] Failed to vectorize email '{}': {}",
-                                idx + 1, fetch_result.emails.len(), email.subject, e
-                            );
-                        }
+                    Err(e) => {
+                        error!(
+                            "[vectorize {}/{}] Failed to vectorize email '{}': {}",
+                            idx + 1, fetch_result.emails.len(), email.subject, e
+                        );
                     }
                 }
-                count
-            };
 
-            match tokio::time::timeout(vectorize_timeout, vectorize_future).await {
-                Ok(count) => {
-                    vectorized_count = count;
-                    info!("Email vectorization complete: {} vectors written", count);
-                }
-                Err(_) => {
-                    error!(
-                        "Email vectorization timed out after {}s — emails are registered but not vectorized",
-                        vectorize_timeout.as_secs()
-                    );
+                // 每处理一封更新一次任务状态
+                if let Some(task) = state.ingest_tasks.write().await.get_mut(&task_id) {
+                    task.vectorized_count = vectorized_count;
+                    task.updated_at = chrono::Utc::now();
                 }
             }
+            info!("Email vectorization complete: {} vectors written", vectorized_count);
         } else {
             info!("Embedding pipeline not available, emails registered without vectors");
         }
 
         info!(
             "Email ingest complete: {} ({} parsed, {} vectorized)",
-            source_name, fetch_result.parsed_count, vectorized_count
+            source_name, parsed_count, vectorized_count
         );
 
-        Ok(ApiResponse::ok(MailIngestResponse {
-            source_name: source_name.clone(),
-            mailbox: fetch_result.mailbox,
-            total_found: fetch_result.total_found,
-            parsed_count: fetch_result.parsed_count,
-            failed_count: fetch_result.failed_count,
-            vectorized_count,
-            message: format!(
-                "Successfully fetched {} emails from '{}', {} vectorized",
-                fetch_result.parsed_count, source_name, vectorized_count
-            ),
-        }))
+        // 更新任务状态为 Completed
+        if let Some(task) = state.ingest_tasks.write().await.get_mut(&task_id) {
+            task.status = IngestTaskStatus::Completed;
+            task.vectorized_count = vectorized_count;
+            task.updated_at = chrono::Utc::now();
+        }
+    }
+
+    /// 获取导入任务状态
+    pub async fn get_ingest_status(
+        State(state): State<Arc<AppState>>,
+        Path(task_id): Path<String>,
+    ) -> Result<Json<ApiResponse<IngestTaskStatusResponse>>, (StatusCode, Json<ApiResponse<IngestTaskStatusResponse>>)>
+    {
+        let tasks = state.ingest_tasks.read().await;
+        match tasks.get(&task_id) {
+            Some(task) => Ok(ApiResponse::ok(IngestTaskStatusResponse { task: task.clone() })),
+            None => Err(api_not_found("Task not found".to_string())),
+        }
+    }
+
+    /// 获取数据源的最新导入任务状态
+    pub async fn get_source_ingest_status(
+        State(state): State<Arc<AppState>>,
+        Path(source_name): Path<String>,
+    ) -> Result<Json<ApiResponse<IngestTaskStatusResponse>>, (StatusCode, Json<ApiResponse<IngestTaskStatusResponse>>)>
+    {
+        let tasks = state.ingest_tasks.read().await;
+        // 找到该数据源最新的任务
+        let latest_task = tasks.values()
+            .filter(|t| t.source_name == source_name)
+            .max_by_key(|t| t.updated_at);
+        
+        match latest_task {
+            Some(task) => Ok(ApiResponse::ok(IngestTaskStatusResponse { task: task.clone() })),
+            None => Err(api_not_found("No ingest task found for this source".to_string())),
+        }
     }
 }
 
 #[cfg(feature = "imap")]
-pub use mail_handlers::ingest_email;
+pub use mail_handlers::{get_ingest_status, get_source_ingest_status, ingest_email};
