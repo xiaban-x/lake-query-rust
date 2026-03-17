@@ -14,6 +14,9 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // 加载 .env 文件（项目根目录或当前目录），文件不存在时静默忽略
+    dotenvy::dotenv().ok();
+
     // 初始化日志
     tracing_subscriber::fmt()
         .with_env_filter(
