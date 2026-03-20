@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use qdrant_client::qdrant::{
-    CreateCollectionBuilder, Distance, PointStruct,
-    SearchPointsBuilder, VectorParamsBuilder, UpsertPointsBuilder,
+    CreateCollectionBuilder, Distance, PointStruct, VectorParamsBuilder,
+    SearchPointsBuilder, UpsertPointsBuilder,
     Filter, Condition, DeletePointsBuilder,
 };
 use qdrant_client::Qdrant;
@@ -60,16 +60,18 @@ impl QdrantVectorStore {
 
     /// 确保向量 collection 存在
     async fn ensure_collection(&self) -> Result<()> {
-        let exists = self
-            .client
-            .collection_exists(&self.collection_name)
-            .await
-            .unwrap_or(false);
+        let exists = match self.client.collection_exists(&self.collection_name).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("Failed to check collection existence: {:?}", e);
+                return Err(anyhow::anyhow!("Failed to check collection existence: {}", e));
+            }
+        };
 
         if !exists {
             info!("Creating Qdrant collection: {} (dim={})", self.collection_name, self.dimension);
 
-            self.client
+            match self.client
                 .create_collection(
                     CreateCollectionBuilder::new(&self.collection_name)
                         .vectors_config(VectorParamsBuilder::new(
@@ -78,7 +80,13 @@ impl QdrantVectorStore {
                         )),
                 )
                 .await
-                .context("Failed to create Qdrant collection")?;
+            {
+                Ok(_) => {},
+                Err(e) => {
+                    tracing::error!("Failed to create Qdrant collection, detail: {:?}", e);
+                    return Err(anyhow::anyhow!("Failed to create Qdrant collection: {}", e));
+                }
+            }
 
             info!("Qdrant collection '{}' created", self.collection_name);
         } else {

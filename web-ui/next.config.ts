@@ -14,6 +14,10 @@ const nextConfig: NextConfig = {
       },
     ];
   },
+  // Increase proxy timeout for slow AI queries (model cold start)
+  experimental: {
+    proxyTimeout: 120_000,
+  },
 };
 
 export default nextConfig;

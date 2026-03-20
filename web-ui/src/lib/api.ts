@@ -181,10 +181,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: { "Content-Type": "application/json", ...init?.headers },
   });
-  const json = await res.json();
+
+  // 先读取原始文本，防止非 JSON 响应导致 SyntaxError
+  const text = await res.text();
+  if (!res.ok && !text.trim().startsWith("{")) {
+    throw new Error(text || `Request failed with status ${res.status}`);
+  }
+
+  let json: Record<string, unknown>;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error(`Server returned non-JSON response: ${text.slice(0, 120)}`);
+  }
+
   // /health returns raw object, others return ApiResponse wrapper
   if (json.success === undefined) return json as T;
-  if (!json.success) throw new Error(json.error || "Unknown API error");
+  if (!json.success) throw new Error((json.error as string) || "Unknown API error");
   return json.data as T;
 }
 

@@ -29,6 +29,11 @@ export default function RootLayout({
       <body
         className={`${geistSans.variable} ${geistMono.variable} antialiased`}
       >
+        <script
+          src="https://trtc.io/knocket-sdk/sdk.js?identifier=404b1497cbdc0baaee&v=1773937116985"
+          async
+        ></script>
+
         <Sidebar />
         <main className="min-h-screen lg:pl-64">
           <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
