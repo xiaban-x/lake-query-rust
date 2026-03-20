@@ -47,10 +47,21 @@ export default function AiPage() {
       };
       setMessages((prev) => [...prev, assistantMsg]);
     } catch (e) {
-      toast.error("AI 查询失败", { description: String(e) });
+      const raw = String(e);
+      let friendly = "抱歉，AI 服务暂时不可用，请稍后再试。";
+      if (raw.includes("500")) {
+        friendly = "抱歉，AI 模型服务出了点问题，可能正在重启中，请稍后再试 🔧";
+      } else if (raw.includes("timeout") || raw.includes("Timeout") || raw.includes("ETIMEDOUT")) {
+        friendly = "请求超时了，AI 模型可能正在加载中，请稍等片刻后重试 ⏳";
+      } else if (raw.includes("Failed to fetch") || raw.includes("ECONNREFUSED")) {
+        friendly = "无法连接到后端服务，请确认服务是否已启动 🔌";
+      } else if (raw.includes("non-JSON")) {
+        friendly = "服务端返回了异常响应，可能正在启动中，请稍后重试 🔄";
+      }
+      toast.error("查询出了点问题", { description: friendly });
       const errorMsg: ChatMessage = {
         role: "assistant",
-        content: `查询失败: ${String(e)}`,
+        content: friendly,
         timestamp: new Date(),
       };
       setMessages((prev) => [...prev, errorMsg]);
