@@ -327,7 +327,7 @@ export default function AiPage() {
               {msg.response && msg.response.action != null && (
                 <details className="mt-2">
                   <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
-                    ▸ 查看执行详情
+                    查看执行详情
                   </summary>
                   <pre className="mt-1 max-h-40 overflow-auto rounded bg-background p-2 font-mono text-xs">
                     {JSON.stringify(msg.response.action, null, 2)}
