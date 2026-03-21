@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
-import { Sparkles, Send, Loader2, Clock, User, Bot, Zap } from "lucide-react";
+import { Sparkles, Send, Loader2, Clock, User, Bot, Zap, Square } from "lucide-react";
 import { getAiStatus, type AiQueryResponse, type AiStatusResponse } from "@/lib/api";
 import { formatMs, cn } from "@/lib/utils";
 
@@ -13,6 +13,7 @@ interface ChatMessage {
   response?: AiQueryResponse;
   timestamp: Date;
   streaming?: boolean;
+  cancelled?: boolean;
 }
 
 export default function AiPage() {
@@ -29,6 +30,8 @@ export default function AiPage() {
   const accContentRef = useRef("");
   // rAF 调度 ID
   const rafIdRef = useRef<number>(0);
+  // 用于取消正在进行的流式请求
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     getAiStatus().then(setStatus).catch(() => {});
@@ -65,6 +68,11 @@ export default function AiPage() {
     });
   }, [scrollToBottom]);
 
+  /** 取消正在进行的对话 */
+  const handleCancel = useCallback(() => {
+    abortControllerRef.current?.abort();
+  }, []);
+
   const handleSubmit = async () => {
     const q = query.trim();
     if (!q || loading) return;
@@ -80,18 +88,23 @@ export default function AiPage() {
 
     // 重置累积内容
     accContentRef.current = "";
+    // 创建新的 AbortController 用于取消
+    const abortController = new AbortController();
+    abortControllerRef.current = abortController;
     setMessages((prev) => [...prev, userMsg, assistantMsg]);
     setQuery("");
     setLoading(true);
 
     let meta: AiQueryResponse | null = null;
     let streamError: string | null = null;
+    let cancelled = false;
 
     try {
       const res = await fetch(`${SSE_BASE}/api/ai/query-stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query: q }),
+        signal: abortController.signal,
       });
 
       if (!res.ok) {
@@ -170,7 +183,9 @@ export default function AiPage() {
         if (shouldBreak) break;
       }
     } catch (e) {
-      if (!streamError) {
+      if (abortController.signal.aborted) {
+        cancelled = true;
+      } else if (!streamError) {
         const raw = String(e);
         let friendly = "抱歉，AI 服务暂时不可用，请稍后再试。";
         if (raw.includes("500")) {
@@ -184,6 +199,7 @@ export default function AiPage() {
       }
     } finally {
       setLoading(false);
+      abortControllerRef.current = null;
       // 取消未执行的 rAF
       if (rafIdRef.current) {
         cancelAnimationFrame(rafIdRef.current);
@@ -192,20 +208,22 @@ export default function AiPage() {
     }
 
     // 🔑 流结束：一次性将最终内容同步到 React 状态
-    const finalContent = streamError || accContentRef.current || meta?.summary || "";
+    const finalContent = accContentRef.current;
     setMessages((prev) =>
       prev.map((msg, i) => {
         if (i !== prev.length - 1) return msg;
         if (streamError) {
-          return { ...msg, content: finalContent, streaming: false };
+          return { ...msg, content: streamError, streaming: false };
         }
+        // 用户取消或正常结束：保留已累积的内容
         return {
           ...msg,
-          content: finalContent,
+          content: finalContent || meta?.summary || "",
           response: meta
-            ? { ...meta, summary: finalContent }
+            ? { ...meta, summary: finalContent || meta.summary }
             : undefined,
           streaming: false,
+          cancelled,
         };
       })
     );
@@ -318,14 +336,24 @@ export default function AiPage() {
               )}
 
               {/* Meta — 流式结束后显示 */}
-              {msg.response && !msg.streaming && (
+              {msg.role === "assistant" && !msg.streaming && (msg.response || msg.cancelled) && (
                 <div className="mt-2 flex items-center gap-3 text-xs text-muted-foreground">
-                  <span className="flex items-center gap-1">
-                    <Clock size={10} />
-                    {formatMs(msg.response.elapsed_ms)}
-                  </span>
-                  {msg.response.tokens_used != null && (
-                    <span>{msg.response.tokens_used} tokens</span>
+                  {msg.response && (
+                    <>
+                      <span className="flex items-center gap-1">
+                        <Clock size={10} />
+                        {formatMs(msg.response.elapsed_ms)}
+                      </span>
+                      {msg.response.tokens_used != null && (
+                        <span>{msg.response.tokens_used} tokens</span>
+                      )}
+                    </>
+                  )}
+                  {msg.cancelled && (
+                    <span className="flex items-center gap-1 text-muted-foreground/70">
+                      <Square size={10} />
+                      已停止生成
+                    </span>
                   )}
                 </div>
               )}
@@ -350,13 +378,23 @@ export default function AiPage() {
           disabled={loading}
           className="flex-1 rounded-xl border border-border bg-card px-4 py-3 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
         />
-        <button
-          onClick={handleSubmit}
-          disabled={loading || !query.trim()}
-          className="inline-flex items-center justify-center rounded-xl bg-primary px-4 py-3 text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
-        >
-          {loading ? <Loader2 size={18} className="animate-spin" /> : <Send size={18} />}
-        </button>
+        {loading ? (
+          <button
+            onClick={handleCancel}
+            className="inline-flex items-center justify-center rounded-xl bg-destructive px-4 py-3 text-destructive-foreground transition-colors hover:bg-destructive/90"
+            title="停止生成"
+          >
+            <Square size={18} />
+          </button>
+        ) : (
+          <button
+            onClick={handleSubmit}
+            disabled={!query.trim()}
+            className="inline-flex items-center justify-center rounded-xl bg-primary px-4 py-3 text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50"
+          >
+            <Send size={18} />
+          </button>
+        )}
       </div>
     </div>
   );
