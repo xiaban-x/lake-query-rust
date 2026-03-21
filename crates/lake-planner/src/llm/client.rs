@@ -7,7 +7,7 @@ use serde::Deserialize;
 use tracing::{debug, info, warn};
 
 use super::types::{ChatMessage, ToolCall, ToolDefinition};
-use super::{ChatChunk, LlmProvider, LlmResponse, StreamingLlmProvider, TokenUsage};
+use super::{ChatChunk, ChatOptions, LlmProvider, LlmResponse, StreamingLlmProvider, TokenUsage};
 
 /// LLM 配置
 #[derive(Debug, Clone)]
@@ -108,6 +108,7 @@ impl LlmProvider for OpenAiCompatibleClient {
         &self,
         messages: &[ChatMessage],
         tools: Option<&[ToolDefinition]>,
+        options: Option<&ChatOptions>,
     ) -> Result<LlmResponse> {
         let url = self.chat_url();
 
@@ -127,6 +128,16 @@ impl LlmProvider for OpenAiCompatibleClient {
             if !tools.is_empty() {
                 body["tools"] = serde_json::json!(tools);
                 body["tool_choice"] = serde_json::json!("auto");
+            }
+        }
+
+        // 注入 conversation_id 和 user（用于服务端 prompt cache）
+        if let Some(opts) = options {
+            if let Some(ref cid) = opts.conversation_id {
+                body["conversation_id"] = serde_json::json!(cid);
+            }
+            if let Some(ref user) = opts.user {
+                body["user"] = serde_json::json!(user);
             }
         }
 
@@ -227,12 +238,14 @@ impl StreamingLlmProvider for OpenAiCompatibleClient {
         &self,
         messages: &[ChatMessage],
         tools: Option<&[ToolDefinition]>,
+        options: Option<&ChatOptions>,
     ) -> Box<dyn Stream<Item = Result<ChatChunk>> + Send> {
         let url = self.chat_url();
         let config = self.config.clone();
         let client = self.client.clone();
         let messages = messages.to_vec();
         let tools = tools.map(|t| t.to_vec());
+        let options = options.cloned();
 
         Box::new(async_stream::try_stream! {
             type Ok = ChatChunk;
@@ -253,6 +266,16 @@ impl StreamingLlmProvider for OpenAiCompatibleClient {
                 if !tools.is_empty() {
                     body["tools"] = serde_json::json!(tools);
                     body["tool_choice"] = serde_json::json!("auto");
+                }
+            }
+
+            // 注入 conversation_id 和 user（用于服务端 prompt cache）
+            if let Some(ref opts) = options {
+                if let Some(ref cid) = opts.conversation_id {
+                    body["conversation_id"] = serde_json::json!(cid);
+                }
+                if let Some(ref user) = opts.user {
+                    body["user"] = serde_json::json!(user);
                 }
             }
 

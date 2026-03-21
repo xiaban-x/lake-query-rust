@@ -122,12 +122,17 @@ export default function AiPage() {
       // eslint-disable-next-line no-constant-condition
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
 
-        buffer += decoder.decode(value, { stream: true });
+        // 即使 done=true，也要把残留的 buffer 数据处理完
+        // （最后一个 SSE 事件可能没有尾部 \n\n，留在 buffer 里）
+        if (done) {
+          buffer += decoder.decode(); // flush decoder
+        } else {
+          buffer += decoder.decode(value, { stream: true });
+        }
 
         const parts = buffer.split("\n\n");
-        buffer = parts.pop() ?? "";
+        buffer = done ? "" : (parts.pop() ?? "");
 
         let shouldBreak = false;
 
@@ -171,7 +176,18 @@ export default function AiPage() {
             continue;
           }
 
-          if (eventType === "done") { shouldBreak = true; break; }
+          if (eventType === "done") {
+            // done 事件带完整耗时 {"elapsed_ms": ...}
+            // ⚠️ 必须同时更新局部变量 meta，否则 stream 循环结束后的
+            // 最终 setMessages 会用 meta（只含 decide 耗时）覆盖掉这里的更新
+            try {
+              const doneData = JSON.parse(data) as { elapsed_ms?: number };
+              if (doneData.elapsed_ms != null && meta) {
+                meta.elapsed_ms = doneData.elapsed_ms;
+              }
+            } catch { /* data 可能为空，忽略 */ }
+            shouldBreak = true; break;
+          }
 
           if (eventType === "error") {
             streamError = data;
@@ -197,7 +213,7 @@ export default function AiPage() {
           }
         }
 
-        if (shouldBreak) break;
+        if (shouldBreak || done) break;
       }
     } catch (e) {
       if (abortController.signal.aborted) {

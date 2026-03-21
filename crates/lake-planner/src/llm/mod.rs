@@ -8,6 +8,15 @@ use async_trait::async_trait;
 use futures::Stream;
 use types::{ChatMessage, ToolCall, ToolDefinition};
 
+/// 聊天请求的额外选项（用于 prompt cache 等场景）
+#[derive(Debug, Clone, Default)]
+pub struct ChatOptions {
+    /// 会话 ID，服务端可据此做 prompt cache（相同 conversation_id 的请求共享 KV cache）
+    pub conversation_id: Option<String>,
+    /// 用户标识，部分推理服务可按 user 做 cache key
+    pub user: Option<String>,
+}
+
 /// LLM Provider trait — 统一 Kimi API / Ollama / OpenAI 兼容接口
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
@@ -16,6 +25,7 @@ pub trait LlmProvider: Send + Sync {
         &self,
         messages: &[ChatMessage],
         tools: Option<&[ToolDefinition]>,
+        options: Option<&ChatOptions>,
     ) -> Result<LlmResponse>;
 
     /// 获取 provider 名称（用于日志和状态展示）
@@ -32,6 +42,7 @@ pub trait StreamingLlmProvider: Send + Sync {
         &self,
         messages: &[ChatMessage],
         tools: Option<&[ToolDefinition]>,
+        options: Option<&ChatOptions>,
     ) -> Box<dyn Stream<Item = Result<ChatChunk>> + Send + 'static>;
 
     /// 获取 provider 名称

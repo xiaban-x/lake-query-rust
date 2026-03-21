@@ -851,6 +851,21 @@ pub async fn ai_query_stream(
     let event_stream = stream! {
         let start = std::time::Instant::now();
 
+        // conversation_id 策略：
+        // - decide 用固定 id "lake-decide"，不同次提问可复用 system prompt 的 KV cache
+        // - stream 每次用唯一 id，**不能复用 cache**——因为服务端的 cache HIT 会直接
+        //   返回上次的完整 completion（非流式格式），导致 SSE 解析器收不到内容
+        let decide_options = lake_planner::ChatOptions {
+            conversation_id: Some("lake-decide".to_string()),
+            user: Some("lake-query".to_string()),
+        };
+        let stream_conv_id = format!("lake-stream-{}", uuid::Uuid::new_v4());
+        let stream_options = lake_planner::ChatOptions {
+            conversation_id: Some(stream_conv_id),
+            user: Some("lake-query".to_string()),
+        };
+        info!("AI query session started");
+
         // ① 发送 "thinking" 状态事件，前端立即显示"正在思考..."
         yield Ok::<Event, Box<dyn Error + Send + Sync>>(
             Event::default().event("status").data("thinking")
@@ -866,7 +881,7 @@ pub async fn ai_query_stream(
         }
 
         // ② 在 stream 内部执行 LLM 决策（非流式，因为需要解析 tool_calls）
-        let decision = match planner.decide_with_context(&user_query, rag_context.as_deref()).await {
+        let decision = match planner.decide_with_context(&user_query, rag_context.as_deref(), Some(&decide_options)).await {
             Ok(d) => d,
             Err(e) => {
                 error!("AI decide failed: {:#}", e);
@@ -921,7 +936,8 @@ pub async fn ai_query_stream(
                 ];
 
                 // 用流式 LLM 直接回答（不带 tools，让 LLM 直接输出文本）
-                let inner_stream = streaming_llm.stream_chat(&messages, None);
+                // 用 stream_options（与 decide 不同的 conversation_id），避免服务端返回 decide 的缓存结果
+                let inner_stream = streaming_llm.stream_chat(&messages, None, Some(&stream_options));
                 let mut inner_stream = Box::into_pin(inner_stream);
 
                 while let Some(chunk_result) = inner_stream.next().await {
@@ -978,7 +994,7 @@ pub async fn ai_query_stream(
                     lake_planner::llm::types::ChatMessage::user(&summary_text),
                 ];
 
-                let inner_stream = streaming_llm.stream_chat(&messages, None);
+                let inner_stream = streaming_llm.stream_chat(&messages, None, Some(&stream_options));
                 let mut inner_stream = Box::into_pin(inner_stream);
 
                 while let Some(chunk_result) = inner_stream.next().await {
@@ -1008,8 +1024,11 @@ pub async fn ai_query_stream(
         let elapsed = start.elapsed().as_millis();
         info!("AI query stream completed in {}ms", elapsed);
 
-        // ④ 发送 done 事件
-        yield Ok(Event::default().event("done").data(""));
+        // ④ 发送 done 事件（带上完整耗时，前端可用来更新 elapsed_ms）
+        let done_json = serde_json::json!({ "elapsed_ms": elapsed });
+        yield Ok(Event::default().event("done").data(
+            serde_json::to_string(&done_json).unwrap_or_else(|_| "{}".to_string())
+        ));
     };
 
     Ok(Sse::new(event_stream)

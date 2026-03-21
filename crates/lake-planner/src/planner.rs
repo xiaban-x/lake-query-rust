@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tracing::{info, warn, error};
 
 use crate::llm::types::{ChatMessage, ToolCall};
-use crate::llm::{ChatChunk, LlmProvider, StreamingLlmProvider};
+use crate::llm::{ChatChunk, ChatOptions, LlmProvider, StreamingLlmProvider};
 use crate::schema::SchemaContext;
 use crate::tools::ToolRegistry;
 
@@ -159,7 +159,7 @@ impl AiPlanner {
         let (rag_context, sources) = self.pre_search(user_query).await;
 
         // 1. LLM 决策（带 RAG 上下文）
-        let decision = self.decide_with_context(user_query, rag_context.as_deref()).await?;
+        let decision = self.decide_with_context(user_query, rag_context.as_deref(), None).await?;
 
         // 2. 根据决策执行
         let action = self.execute_decision(&decision, user_query).await?;
@@ -193,7 +193,7 @@ impl AiPlanner {
     /// 第一步：LLM 决策 — 返回 tool_calls 或 content（DirectAnswer）
     /// 这一步是非流式的（function calling 需要完整 JSON）
     pub async fn decide(&self, user_query: &str) -> Result<LlmDecision> {
-        self.decide_with_context(user_query, None).await
+        self.decide_with_context(user_query, None, None).await
     }
 
     /// RAG 预检索：在 LLM 决策前先做向量搜索，返回上下文文本和 SourceReference 列表
@@ -292,7 +292,12 @@ impl AiPlanner {
     }
 
     /// 带 RAG 上下文的 LLM 决策
-    pub async fn decide_with_context(&self, user_query: &str, rag_context: Option<&str>) -> Result<LlmDecision> {
+    pub async fn decide_with_context(
+        &self,
+        user_query: &str,
+        rag_context: Option<&str>,
+        options: Option<&ChatOptions>,
+    ) -> Result<LlmDecision> {
         info!("AI Planner deciding for query: '{}' (has_rag_context={})", user_query, rag_context.is_some());
 
         let system_prompt = self.build_system_prompt()?;
@@ -315,7 +320,7 @@ impl AiPlanner {
         let has_vector = self.vector_search.is_some();
         let tools = ToolRegistry::all_tools(has_vector);
 
-        let llm_response = self.llm.chat(&messages, Some(&tools)).await
+        let llm_response = self.llm.chat(&messages, Some(&tools), options).await
             .context("LLM chat request failed in decide()")?;
 
         let tokens_used = llm_response.usage.as_ref().map(|u| u.total_tokens);
@@ -607,7 +612,7 @@ impl AiPlanner {
         ];
 
         // 使用流式 LLM 生成 summary
-        let mut inner = streaming_llm.stream_chat(&messages, None);
+        let mut inner = streaming_llm.stream_chat(&messages, None, None);
 
         // 直接用 poll_fn 轮询，poll_fn 会确保 inner 的生命周期正确
         let stream = futures::stream::poll_fn(move |cx| {
