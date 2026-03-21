@@ -32,6 +32,8 @@ export default function AiPage() {
   const rafIdRef = useRef<number>(0);
   // 用于取消正在进行的流式请求
   const abortControllerRef = useRef<AbortController | null>(null);
+  // 中文输入法组合状态（composing 时回车不提交）
+  const isComposingRef = useRef(false);
 
   useEffect(() => {
     getAiStatus().then(setStatus).catch(() => {});
@@ -374,7 +376,9 @@ export default function AiPage() {
           placeholder="输入你的问题..."
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && handleSubmit()}
+          onCompositionStart={() => { isComposingRef.current = true; }}
+          onCompositionEnd={() => { isComposingRef.current = false; }}
+          onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && !isComposingRef.current && handleSubmit()}
           disabled={loading}
           className="flex-1 rounded-xl border border-border bg-card px-4 py-3 text-sm placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"
         />
