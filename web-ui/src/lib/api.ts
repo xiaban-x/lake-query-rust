@@ -154,6 +154,24 @@ export interface TextIngestResponse {
   message: string;
 }
 
+// ── Source Reference (RAG) ────────────────────────────────────────────────────
+export interface SourceReference {
+  /** 数据源类型: email, document, image, csv, json 等 */
+  source_type: string;
+  /** 标题 / 文件名 / 邮件主题 */
+  title: string;
+  /** 引用的文本片段 */
+  text: string;
+  /** 相似度分数 (0.0 ~ 1.0) */
+  score: number;
+  /** 数据源 ID */
+  source_id: string;
+  /** chunk 索引 */
+  chunk_index: number;
+  /** 额外元数据 (JSON string) */
+  metadata: string;
+}
+
 // ── AI query ─────────────────────────────────────────────────────────────────
 export interface AiQueryRequest {
   query: string;
@@ -165,6 +183,7 @@ export interface AiQueryResponse {
   summary: string;
   elapsed_ms: number;
   tokens_used: number | null;
+  sources?: SourceReference[];
 }
 
 export interface AiStatusResponse {

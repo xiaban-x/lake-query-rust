@@ -7,5 +7,5 @@ pub mod tools;
 pub use llm::{ChatChunk, LlmProvider, OpenAiCompatibleClient, LlmConfig, StreamingLlmProvider};
 pub use llm::types::{ChatMessage, ChatRole, ToolCall, ToolDefinition, ToolFunction};
 pub use schema::SchemaContext;
-pub use planner::{AiPlanner, PlannerResult, PlannerAction, LlmDecision, DecisionKind};
+pub use planner::{AiPlanner, PlannerResult, PlannerAction, LlmDecision, DecisionKind, SourceReference};
 pub use tools::ToolRegistry;

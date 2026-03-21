@@ -856,8 +856,17 @@ pub async fn ai_query_stream(
             Event::default().event("status").data("thinking")
         );
 
+        // ①-b RAG 预检索：先做向量搜索获取上下文
+        let (rag_context, sources) = planner.pre_search(&user_query).await;
+
+        // 如果有检索到源引用，发送 sources 事件
+        if !sources.is_empty() {
+            let sources_json = serde_json::to_string(&sources).unwrap_or_else(|_| "[]".to_string());
+            yield Ok(Event::default().event("sources").data(sources_json));
+        }
+
         // ② 在 stream 内部执行 LLM 决策（非流式，因为需要解析 tool_calls）
-        let decision = match planner.decide(&user_query).await {
+        let decision = match planner.decide_with_context(&user_query, rag_context.as_deref()).await {
             Ok(d) => d,
             Err(e) => {
                 error!("AI decide failed: {:#}", e);
@@ -901,7 +910,14 @@ pub async fn ai_query_stream(
 
                 let messages = vec![
                     lake_planner::llm::types::ChatMessage::system(&system_prompt),
-                    lake_planner::llm::types::ChatMessage::user(&user_query),
+                    // 如果有 RAG 上下文，注入到用户消息中，让流式 LLM 也能看到检索结果
+                    if let Some(ref ctx) = rag_context {
+                        lake_planner::llm::types::ChatMessage::user(
+                            &format!("以下是从知识库中检索到的相关内容，请参考这些内容来回答问题：\n\n{}\n\n---\n\n用户问题: {}", ctx, &user_query)
+                        )
+                    } else {
+                        lake_planner::llm::types::ChatMessage::user(&user_query)
+                    },
                 ];
 
                 // 用流式 LLM 直接回答（不带 tools，让 LLM 直接输出文本）

@@ -22,6 +22,8 @@ pub struct LlmConfig {
     pub temperature: f32,
     /// 最大输出 token 数
     pub max_tokens: Option<u32>,
+    /// HTTP 请求超时（秒），默认 90 秒
+    pub timeout_secs: u64,
 }
 
 impl Default for LlmConfig {
@@ -32,6 +34,7 @@ impl Default for LlmConfig {
             model: "kimi-k2-turbo-preview".to_string(),
             temperature: 0.0,
             max_tokens: Some(4096),
+            timeout_secs: 90,
         }
     }
 }
@@ -51,6 +54,10 @@ impl LlmConfig {
         let max_tokens: Option<u32> = std::env::var("LLM_MAX_TOKENS")
             .ok()
             .and_then(|t| t.parse().ok());
+        let timeout_secs: u64 = std::env::var("LLM_TIMEOUT")
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(90);
 
         Self {
             base_url,
@@ -58,6 +65,7 @@ impl LlmConfig {
             model,
             temperature,
             max_tokens: max_tokens.or(Some(4096)),
+            timeout_secs,
         }
     }
 }
@@ -72,13 +80,13 @@ impl OpenAiCompatibleClient {
     /// 创建客户端实例
     pub fn new(config: LlmConfig) -> Self {
         let client = Client::builder()
-            .timeout(std::time::Duration::from_secs(120)) // LLM 请求可能较慢，给 120 秒
+            .timeout(std::time::Duration::from_secs(config.timeout_secs))
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| Client::new());
         info!(
-            "LLM client initialized: model={}, base_url={}",
-            config.model, config.base_url
+            "LLM client initialized: model={}, base_url={}, timeout={}s",
+            config.model, config.base_url, config.timeout_secs
         );
         Self { config, client }
     }

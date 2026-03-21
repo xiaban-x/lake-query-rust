@@ -1,8 +1,8 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback } from "react";
-import { Sparkles, Send, Loader2, Clock, User, Bot, Zap, Square } from "lucide-react";
-import { getAiStatus, type AiQueryResponse, type AiStatusResponse } from "@/lib/api";
+import { Sparkles, Send, Loader2, Clock, User, Bot, Zap, Square, Mail, FileText, Image, Table2, FileSpreadsheet, Database, ChevronDown, ChevronRight } from "lucide-react";
+import { getAiStatus, type AiQueryResponse, type AiStatusResponse, type SourceReference } from "@/lib/api";
 import { formatMs, cn } from "@/lib/utils";
 
 const SSE_BASE = process.env.NEXT_PUBLIC_SSE_URL || "http://localhost:3000";
@@ -11,6 +11,7 @@ interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   response?: AiQueryResponse;
+  sources?: SourceReference[];
   timestamp: Date;
   streaming?: boolean;
   cancelled?: boolean;
@@ -141,6 +142,20 @@ export default function AiPage() {
           }
 
           if (eventType === "status") continue;
+
+          if (eventType === "sources") {
+            try {
+              const parsed = JSON.parse(data) as SourceReference[];
+              setMessages((prev) =>
+                prev.map((msg, i) =>
+                  i === prev.length - 1
+                    ? { ...msg, sources: parsed }
+                    : msg
+                )
+              );
+            } catch { /* ignore */ }
+            continue;
+          }
 
           if (eventType === "meta") {
             try {
@@ -325,6 +340,11 @@ export default function AiPage() {
                 </p>
               ) : null}
 
+              {/* 源文件引用卡片 — RAG 检索到的引用 */}
+              {msg.sources && msg.sources.length > 0 && !msg.streaming && (
+                <SourceReferences sources={msg.sources} />
+              )}
+
               {/* Action detail — 查询完成后显示 */}
               {msg.response && msg.response.action != null && (
                 <details className="mt-2">
@@ -399,6 +419,105 @@ export default function AiPage() {
             <Send size={18} />
           </button>
         )}
+      </div>
+    </div>
+  );
+}
+
+// ── 源引用图标映射 ──────────────────────────────────────────────────────────
+function sourceTypeIcon(sourceType: string) {
+  switch (sourceType.toLowerCase()) {
+    case "email":
+      return <Mail size={14} className="text-blue-500" />;
+    case "document":
+      return <FileText size={14} className="text-orange-500" />;
+    case "image":
+      return <Image size={14} className="text-purple-500" />;
+    case "csv":
+      return <FileSpreadsheet size={14} className="text-green-500" />;
+    case "json":
+      return <Database size={14} className="text-yellow-500" />;
+    default:
+      return <Table2 size={14} className="text-muted-foreground" />;
+  }
+}
+
+function sourceTypeLabel(sourceType: string): string {
+  switch (sourceType.toLowerCase()) {
+    case "email": return "邮件";
+    case "document": return "文档";
+    case "image": return "图片";
+    case "csv": return "CSV";
+    case "json": return "JSON";
+    case "text": return "文本";
+    default: return sourceType;
+  }
+}
+
+// ── SourceReferences 组件 ───────────────────────────────────────────────────
+function SourceReferences({ sources }: { sources: SourceReference[] }) {
+  const [expandedIdx, setExpandedIdx] = useState<number | null>(null);
+
+  return (
+    <div className="mt-3 border-t border-border pt-3">
+      <p className="mb-2 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+        <Database size={12} />
+        引用来源 ({sources.length})
+      </p>
+      <div className="space-y-1.5">
+        {sources.map((src, idx) => {
+          const isExpanded = expandedIdx === idx;
+          let parsedMeta: Record<string, unknown> = {};
+          try { parsedMeta = JSON.parse(src.metadata); } catch { /* ignore */ }
+
+          return (
+            <div
+              key={`src-${idx}-${src.source_id}-${src.chunk_index}`}
+              className="rounded-lg border border-border bg-background/60 text-xs transition-colors hover:bg-muted/40"
+            >
+              {/* Header row: 点击展开/折叠 */}
+              <button
+                type="button"
+                className="flex w-full items-center gap-2 px-3 py-2 text-left"
+                onClick={() => setExpandedIdx(isExpanded ? null : idx)}
+              >
+                {sourceTypeIcon(src.source_type)}
+                <span className="flex-1 truncate font-medium">
+                  {src.title || "未命名"}
+                </span>
+                <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">
+                  {sourceTypeLabel(src.source_type)}
+                </span>
+                <span className="shrink-0 text-[10px] text-muted-foreground">
+                  {(src.score * 100).toFixed(0)}%
+                </span>
+                {isExpanded ? (
+                  <ChevronDown size={12} className="shrink-0 text-muted-foreground" />
+                ) : (
+                  <ChevronRight size={12} className="shrink-0 text-muted-foreground" />
+                )}
+              </button>
+
+              {/* 展开的引用内容 */}
+              {isExpanded && (
+                <div className="border-t border-border px-3 py-2">
+                  <p className="whitespace-pre-wrap text-xs leading-relaxed text-foreground/80">
+                    {src.text}
+                  </p>
+                  {/* 邮件特有元数据 */}
+                  {src.source_type === "email" && parsedMeta.from && (
+                    <div className="mt-2 space-y-0.5 text-[10px] text-muted-foreground">
+                      {parsedMeta.from && <p>发件人: {String(parsedMeta.from)}</p>}
+                      {parsedMeta.to && <p>收件人: {String(parsedMeta.to)}</p>}
+                      {parsedMeta.date && <p>日期: {String(parsedMeta.date)}</p>}
+                      {parsedMeta.subject && <p>主题: {String(parsedMeta.subject)}</p>}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );

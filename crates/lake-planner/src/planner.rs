@@ -40,6 +40,27 @@ pub struct PlannerResult {
     pub elapsed_ms: u64,
     /// LLM 使用的 token 数
     pub tokens_used: Option<u32>,
+    /// RAG 检索到的引用来源
+    pub sources: Vec<SourceReference>,
+}
+
+/// RAG 检索到的引用来源
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceReference {
+    /// 数据源类型: email, document, image, csv, json 等
+    pub source_type: String,
+    /// 标题 / 文件名 / 邮件主题
+    pub title: String,
+    /// 引用的文本片段
+    pub text: String,
+    /// 相似度分数 (0.0 ~ 1.0)
+    pub score: f32,
+    /// 数据源 ID
+    pub source_id: String,
+    /// chunk 索引
+    pub chunk_index: usize,
+    /// 额外元数据 (JSON)
+    pub metadata: String,
 }
 
 /// AI 决策的执行动作
@@ -134,8 +155,11 @@ impl AiPlanner {
         let start = std::time::Instant::now();
         info!("AI Planner processing query: '{}'", user_query);
 
-        // 1. LLM 决策
-        let decision = self.decide(user_query).await?;
+        // 0. RAG 预检索：如果向量搜索可用，先做语义搜索获取上下文
+        let (rag_context, sources) = self.pre_search(user_query).await;
+
+        // 1. LLM 决策（带 RAG 上下文）
+        let decision = self.decide_with_context(user_query, rag_context.as_deref()).await?;
 
         // 2. 根据决策执行
         let action = self.execute_decision(&decision, user_query).await?;
@@ -145,9 +169,10 @@ impl AiPlanner {
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
         info!(
-            "AI Planner completed: action={}, elapsed={}ms",
+            "AI Planner completed: action={}, elapsed={}ms, sources={}",
             action_type_name(&action),
-            elapsed_ms
+            elapsed_ms,
+            sources.len()
         );
 
         Ok(PlannerResult {
@@ -156,6 +181,7 @@ impl AiPlanner {
             summary,
             elapsed_ms,
             tokens_used: decision.tokens_used,
+            sources,
         })
     }
 
@@ -167,12 +193,123 @@ impl AiPlanner {
     /// 第一步：LLM 决策 — 返回 tool_calls 或 content（DirectAnswer）
     /// 这一步是非流式的（function calling 需要完整 JSON）
     pub async fn decide(&self, user_query: &str) -> Result<LlmDecision> {
-        info!("AI Planner deciding for query: '{}'", user_query);
+        self.decide_with_context(user_query, None).await
+    }
+
+    /// RAG 预检索：在 LLM 决策前先做向量搜索，返回上下文文本和 SourceReference 列表
+    ///
+    /// 注意：为避免注入过多上下文导致 LLM 生成超时，会对每个 chunk 截断并限制总字符数。
+    pub async fn pre_search(&self, user_query: &str) -> (Option<String>, Vec<SourceReference>) {
+        let search_engine = match &self.vector_search {
+            Some(e) => e,
+            None => return (None, vec![]),
+        };
+
+        let request = SearchRequest {
+            query: user_query.to_string(),
+            top_k: 3, // 减少检索数量，降低 prompt token 消耗
+            source_type: None,
+            threshold: 0.35, // 稍微提高阈值，只保留更相关的结果
+        };
+
+        /// 单个 chunk 注入到 LLM prompt 的最大字符数（超过则截断）
+        const MAX_CHUNK_CHARS: usize = 500;
+        /// 注入到 LLM prompt 的总上下文最大字符数
+        const MAX_CONTEXT_CHARS: usize = 1500;
+
+        match search_engine.search(&request).await {
+            Ok(result) if !result.hits.is_empty() => {
+                info!("RAG pre-search found {} relevant chunks", result.hits.len());
+
+                let mut context_parts = Vec::new();
+                let mut sources = Vec::new();
+                let mut total_chars: usize = 0;
+
+                for (i, hit) in result.hits.iter().enumerate() {
+                    // 截断过长的文本片段
+                    let truncated_text = if hit.text.len() > MAX_CHUNK_CHARS {
+                        let boundary = hit.text.char_indices()
+                            .nth(MAX_CHUNK_CHARS)
+                            .map(|(idx, _)| idx)
+                            .unwrap_or(hit.text.len());
+                        format!("{}...", &hit.text[..boundary])
+                    } else {
+                        hit.text.clone()
+                    };
+
+                    let part = format!(
+                        "[引用{}] 来源: {} | 标题: {} | 相似度: {:.2}\n{}",
+                        i + 1,
+                        hit.source_type,
+                        hit.title,
+                        hit.score,
+                        truncated_text
+                    );
+
+                    // 检查总字符数是否超限
+                    if total_chars + part.len() > MAX_CONTEXT_CHARS && !context_parts.is_empty() {
+                        info!("RAG context truncated at {} chunks (total_chars={})", i, total_chars);
+                        // 后续 source 仍然加入 sources 列表（前端可展示完整引用），但不注入 LLM prompt
+                        sources.push(SourceReference {
+                            source_type: hit.source_type.clone(),
+                            title: hit.title.clone(),
+                            text: hit.text.clone(),
+                            score: hit.score,
+                            source_id: hit.source_id.clone(),
+                            chunk_index: hit.chunk_index,
+                            metadata: hit.metadata.clone(),
+                        });
+                        continue;
+                    }
+
+                    total_chars += part.len();
+                    context_parts.push(part);
+
+                    sources.push(SourceReference {
+                        source_type: hit.source_type.clone(),
+                        title: hit.title.clone(),
+                        text: hit.text.clone(), // sources 列表保留完整文本（前端展示用）
+                        score: hit.score,
+                        source_id: hit.source_id.clone(),
+                        chunk_index: hit.chunk_index,
+                        metadata: hit.metadata.clone(),
+                    });
+                }
+
+                let context = context_parts.join("\n\n---\n\n");
+                info!("RAG context injected: {} chunks, {} chars", context_parts.len(), context.len());
+                (Some(context), sources)
+            }
+            Ok(_) => {
+                info!("RAG pre-search returned no relevant results");
+                (None, vec![])
+            }
+            Err(e) => {
+                warn!("RAG pre-search failed (non-fatal): {}", e);
+                (None, vec![])
+            }
+        }
+    }
+
+    /// 带 RAG 上下文的 LLM 决策
+    pub async fn decide_with_context(&self, user_query: &str, rag_context: Option<&str>) -> Result<LlmDecision> {
+        info!("AI Planner deciding for query: '{}' (has_rag_context={})", user_query, rag_context.is_some());
 
         let system_prompt = self.build_system_prompt()?;
+        
+        // 如果有 RAG 上下文，将其注入到用户消息中
+        let user_message = if let Some(context) = rag_context {
+            format!(
+                "以下是从知识库中检索到的相关内容，请参考这些内容来回答问题：\n\n{}\n\n---\n\n用户问题: {}",
+                context, user_query
+            )
+        } else {
+            user_query.to_string()
+        };
+
         let messages = vec![
             ChatMessage::system(&system_prompt),
-            ChatMessage::user(user_query),
+            ChatMessage::user(&user_message),
         ];
 
         let has_vector = self.vector_search.is_some();
@@ -229,41 +366,24 @@ impl AiPlanner {
         let schema_info = self.schema_ctx.generate_schema_prompt()?;
         let has_vector = self.vector_search.is_some();
 
-        let mut prompt = String::from(r#"你是一个智能数据查询助手，负责帮助用户从数据湖中查找信息。
+        let mut prompt = String::from(r#"你是数据查询助手。根据用户问题选择合适工具查找信息。
 
-## 你的能力
-
-1. **SQL 查询**: 你可以对结构化数据表执行 SQL 查询。请基于下方提供的表 Schema 生成准确的 SQL。
-   - 使用 DataFusion SQL 语法（兼容标准 SQL）
-   - 支持 SELECT, WHERE, GROUP BY, ORDER BY, JOIN, 聚合函数 (COUNT, SUM, AVG, MIN, MAX) 等
-   - 字符串比较使用单引号: WHERE name = 'Alice'
-"#);
+## 工具选择规则
+- 结构化查询（字段/统计/排序）→ `sql_query`（DataFusion SQL 语法，仅 SELECT）"#);
 
         if has_vector {
             prompt.push_str(r#"
-2. **语义搜索**: 你可以对非结构化内容（文档、邮件、图片 OCR 文字）进行语义搜索。当用户的查询是模糊的、描述性的、关于内容含义的时候，使用语义搜索。
-
-3. **混合搜索**: 当用户的查询同时涉及结构化数据和非结构化内容时，你可以组合使用 SQL 和语义搜索。
-"#);
+- 语义模糊查询（文档/邮件内容）→ `semantic_search`
+- 同时涉及结构化+语义 → `hybrid_search`"#);
         }
 
         prompt.push_str(r#"
-## 判断规则
+- 一般性问题 → 直接回答
+- 若消息含「知识库检索内容」且足够回答问题，可直接文本回答，无需调工具
 
-请根据以下规则选择最合适的工具:
-
-- 如果用户询问的是关于表中特定字段、数量、统计、排序等结构化问题 → 使用 `sql_query`
-- 如果用户询问的是关于文档、邮件、图片中的内容（语义模糊的问题） → 使用 `semantic_search`
-- 如果用户的问题同时涉及结构化数据和语义内容 → 使用 `hybrid_search`
-- 如果用户的问题是一般性问题（不需要查询数据） → 直接回答
-
-## 重要注意事项
-
-- SQL 查询时，表名和列名必须与下方 Schema 中完全一致
-- 不要编造不存在的表或列
-- 对于中文列名或包含特殊字符的列名，使用双引号包裹: SELECT "用户名" FROM users
-- 如果用户的查询不明确，优先尝试使用最可能有用的工具
-- 生成 SQL 时优先考虑安全性，只使用 SELECT 查询
+## SQL 注意事项
+- 表名/列名必须与 Schema 一致，中文列名用双引号包裹
+- 不要编造不存在的表或列，仅使用 SELECT
 
 "#);
 
