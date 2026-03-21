@@ -1,11 +1,13 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::Stream;
+use futures::StreamExt;
 use reqwest::Client;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
 use super::types::{ChatMessage, ToolCall, ToolDefinition};
-use super::{LlmProvider, LlmResponse, TokenUsage};
+use super::{ChatChunk, LlmProvider, LlmResponse, StreamingLlmProvider, TokenUsage};
 
 /// LLM 配置
 #[derive(Debug, Clone)]
@@ -212,6 +214,142 @@ impl LlmProvider for OpenAiCompatibleClient {
     }
 }
 
+impl StreamingLlmProvider for OpenAiCompatibleClient {
+    fn stream_chat(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Box<dyn Stream<Item = Result<ChatChunk>> + Send> {
+        let url = self.chat_url();
+        let config = self.config.clone();
+        let client = self.client.clone();
+        let messages = messages.to_vec();
+        let tools = tools.map(|t| t.to_vec());
+
+        Box::new(async_stream::try_stream! {
+            type Ok = ChatChunk;
+            type Err = anyhow::Error;
+            // 构建请求体
+            let mut body = serde_json::json!({
+                "model": config.model,
+                "messages": messages,
+                "temperature": config.temperature,
+                "stream": true,
+            });
+
+            if let Some(max_tokens) = config.max_tokens {
+                body["max_tokens"] = serde_json::json!(max_tokens);
+            }
+
+            if let Some(tools) = tools {
+                if !tools.is_empty() {
+                    body["tools"] = serde_json::json!(tools);
+                    body["tool_choice"] = serde_json::json!("auto");
+                }
+            }
+
+            debug!("LLM stream request to {}", url);
+
+            let mut request = client.post(&url)
+                .header("Content-Type", "application/json");
+
+            if !config.api_key.is_empty() {
+                request = request.header("Authorization", format!("Bearer {}", config.api_key));
+            }
+
+            let response = request.json(&body).send().await
+                .context("Failed to send streaming request")?
+                .error_for_status()
+                .context("LLM stream API returned error")?;
+
+            // 获取字节流
+            let mut stream = response.bytes_stream();
+
+            // SSE 行缓冲区
+            let mut current_line = Vec::new();
+            let mut done = false;
+
+            while let Some(chunk) = stream.next().await {
+                if done { break; }
+                let bytes = chunk.context("Failed to read stream chunk")?;
+
+                for byte in bytes {
+                    if byte == b'\n' {
+                        // 处理完整的行
+                        let line = String::from_utf8_lossy(&current_line).trim().to_string();
+                        current_line.clear();
+
+                        if line.is_empty() || !line.starts_with("data: ") {
+                            continue;
+                        }
+
+                        let data = &line[6..]; // 去掉 "data: " 前缀
+
+                        if data == "[DONE]" {
+                            yield ChatChunk {
+                                content: None,
+                                done: true,
+                                tool_calls: vec![],
+                            };
+                            done = true;
+                            break;
+                        }
+
+                        // 解析 SSE JSON
+                        match serde_json::from_str::<SseResponse>(data) {
+                            Ok(sse) => {
+                                // 检查 finish_reason
+                                let finish_reason = sse.choices.first()
+                                    .and_then(|c| c.finish_reason.as_deref());
+
+                                if let Some(delta) = sse.choices.first().and_then(|c| c.delta.content.as_ref()) {
+                                    if !delta.is_empty() {
+                                        yield ChatChunk {
+                                            content: Some(delta.clone()),
+                                            done: false,
+                                            tool_calls: vec![],
+                                        };
+                                    }
+                                }
+
+                                // finish_reason 不为 None 表示生成结束
+                                if finish_reason.is_some() {
+                                    yield ChatChunk {
+                                        content: None,
+                                        done: true,
+                                        tool_calls: vec![],
+                                    };
+                                    done = true;
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                debug!("Failed to parse SSE line: {} -> {:?}", data, e);
+                            }
+                        }
+                    } else {
+                        current_line.push(byte);
+                    }
+                }
+            }
+        })
+    }
+
+    fn name(&self) -> &str {
+        if self.config.base_url.contains("moonshot") {
+            "kimi"
+        } else if self.config.base_url.contains("localhost:11434") {
+            "ollama"
+        } else {
+            "openai-compatible"
+        }
+    }
+
+    fn model(&self) -> &str {
+        &self.config.model
+    }
+}
+
 // ========== OpenAI API Response Types ==========
 
 #[derive(Debug, Deserialize)]
@@ -238,4 +376,33 @@ struct OpenAiUsage {
     prompt_tokens: u32,
     completion_tokens: u32,
     total_tokens: u32,
+}
+
+// ========== SSE Streaming Response Types ==========
+
+#[derive(Debug, Deserialize)]
+struct SseResponse {
+    choices: Vec<SseChoice>,
+    #[allow(dead_code)]
+    id: Option<String>,
+    #[allow(dead_code)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseChoice {
+    delta: SseDelta,
+    #[allow(dead_code)]
+    index: Option<u32>,
+    #[allow(dead_code)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseDelta {
+    content: Option<String>,
+    #[allow(dead_code)]
+    tool_calls: Option<Vec<ToolCall>>,
+    #[allow(dead_code)]
+    role: Option<String>,
 }

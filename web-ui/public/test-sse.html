@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>SSE Test</title></head>
+<body>
+<h2>SSE 流式测试</h2>
+<button id="btn">发送「你好」</button>
+<div id="log" style="white-space:pre-wrap;font-family:monospace;font-size:13px;margin-top:16px;"></div>
+<h3>实时内容：</h3>
+<div id="content" style="font-size:16px;border:1px solid #ccc;padding:12px;min-height:60px;"></div>
+
+<script>
+const log = document.getElementById('log');
+const content = document.getElementById('content');
+
+function addLog(msg) {
+  log.textContent += msg + '\n';
+}
+
+document.getElementById('btn').onclick = async function() {
+  log.textContent = '';
+  content.textContent = '';
+  const start = Date.now();
+  let acc = '';
+
+  addLog('🔗 发起 POST...');
+
+  const resp = await fetch('http://localhost:3000/api/ai/query-stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query: '你好' }),
+  });
+
+  addLog(`✅ 连接建立 (${Date.now() - start}ms)`);
+
+  const reader = resp.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  let readCount = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    const raw = dec.decode(value, { stream: true });
+    readCount++;
+    const elapsed = ((Date.now() - start) / 1000).toFixed(2);
+    addLog(`[${elapsed}s] read#${readCount} (${raw.length}b): ${raw.replace(/\n/g, '\\n').slice(0, 120)}`);
+
+    // 手动解析 SSE
+    buf += raw;
+    const events = buf.split('\n\n');
+    buf = events.pop();
+
+    for (const block of events) {
+      const lines = block.split('\n');
+      let eventType = '';
+      let data = '';
+      for (const line of lines) {
+        if (line.startsWith('event:')) eventType = line.slice(6).trim();
+        else if (line.startsWith('data:')) data = line.slice(5).trim();
+      }
+
+      if (!eventType && data) {
+        acc += data;
+        content.textContent = acc;
+      }
+    }
+  }
+
+  addLog(`\n✅ 完成 (${((Date.now() - start)/1000).toFixed(2)}s), read 次数: ${readCount}`);
+  addLog(`📝 最终内容: "${acc}"`);
+};
+</script>
+</body>
+</html>

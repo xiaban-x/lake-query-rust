@@ -2515,10 +2515,12 @@ name = "lake-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-stream",
  "async-trait",
  "axum 0.8.8",
  "chrono",
  "dotenvy",
+ "futures",
  "lake-core",
  "lake-engine",
  "lake-ingest",
@@ -2529,6 +2531,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-stream",
  "tower 0.5.3",
  "tower-http",
  "tracing",
@@ -2596,8 +2599,10 @@ name = "lake-planner"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-stream",
  "async-trait",
  "chrono",
+ "futures",
  "lake-core",
  "lake-engine",
  "lake-storage",

@@ -26,6 +26,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/vector/status", get(handlers::vector_status))
         // AI 自然语言查询 (阶段三)
         .route("/api/ai/query", post(handlers::ai_query))
+        .route("/api/ai/query-stream", post(handlers::ai_query_stream))
         // AI 状态 (阶段三)
         .route("/api/ai/status", get(handlers::ai_status))
         // 表信息

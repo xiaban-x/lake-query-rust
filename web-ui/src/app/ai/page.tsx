@@ -1,16 +1,18 @@
 "use client";
 
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { Sparkles, Send, Loader2, Clock, User, Bot, Zap } from "lucide-react";
-import { toast } from "sonner";
-import { aiQuery, getAiStatus, type AiQueryResponse, type AiStatusResponse } from "@/lib/api";
+import { getAiStatus, type AiQueryResponse, type AiStatusResponse } from "@/lib/api";
 import { formatMs, cn } from "@/lib/utils";
+
+const SSE_BASE = process.env.NEXT_PUBLIC_SSE_URL || "http://localhost:3000";
 
 interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   response?: AiQueryResponse;
   timestamp: Date;
+  streaming?: boolean;
 }
 
 export default function AiPage() {
@@ -20,54 +22,193 @@ export default function AiPage() {
   const [status, setStatus] = useState<AiStatusResponse | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
+  // 🔑 流式显示的核心：用 ref 直接操作 DOM，完全跳过 React 渲染循环
+  const streamingTextRef = useRef<HTMLSpanElement>(null);
+  const streamingPlaceholderRef = useRef<HTMLSpanElement>(null);
+  // 累积的文本内容（不触发 re-render）
+  const accContentRef = useRef("");
+  // rAF 调度 ID
+  const rafIdRef = useRef<number>(0);
+
   useEffect(() => {
     getAiStatus().then(setStatus).catch(() => {});
   }, []);
 
+  // 自动滚动到底部
+  const scrollToBottom = useCallback(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, []);
+
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-  }, [messages]);
+    scrollToBottom();
+  }, [messages, scrollToBottom]);
+
+  /**
+   * 🔑 核心优化：流式文本直接写 DOM（跳过 React），rAF 节流滚动
+   *
+   * 之前的问题：
+   * - 每个 token 都 setState → React diff → commit → 浏览器 paint，链路太长
+   * - await waitForPaint() 每个 token 等一帧（~16ms），人为增加延迟
+   *
+   * 新策略：
+   * 1. 流式文本 token 到达后，直接 `textContent +=`（零延迟写 DOM）
+   * 2. rAF 节流自动滚动（每帧最多一次）
+   * 3. 流结束后，一次性 setState 将最终内容同步到 React 状态
+   */
+  const scheduleScroll = useCallback(() => {
+    if (rafIdRef.current) return; // 本帧已安排
+    rafIdRef.current = requestAnimationFrame(() => {
+      rafIdRef.current = 0;
+      scrollToBottom();
+    });
+  }, [scrollToBottom]);
 
   const handleSubmit = async () => {
     const q = query.trim();
     if (!q || loading) return;
 
     const userMsg: ChatMessage = { role: "user", content: q, timestamp: new Date() };
-    setMessages((prev) => [...prev, userMsg]);
+    const assistantMsg: ChatMessage = {
+      role: "assistant",
+      content: "",
+      response: undefined,
+      timestamp: new Date(),
+      streaming: true,
+    };
+
+    // 重置累积内容
+    accContentRef.current = "";
+    setMessages((prev) => [...prev, userMsg, assistantMsg]);
     setQuery("");
     setLoading(true);
 
+    let meta: AiQueryResponse | null = null;
+    let streamError: string | null = null;
+
     try {
-      const res = await aiQuery({ query: q });
-      const assistantMsg: ChatMessage = {
-        role: "assistant",
-        content: res.summary,
-        response: res,
-        timestamp: new Date(),
-      };
-      setMessages((prev) => [...prev, assistantMsg]);
-    } catch (e) {
-      const raw = String(e);
-      let friendly = "抱歉，AI 服务暂时不可用，请稍后再试。";
-      if (raw.includes("500")) {
-        friendly = "抱歉，AI 模型服务出了点问题，可能正在重启中，请稍后再试 🔧";
-      } else if (raw.includes("timeout") || raw.includes("Timeout") || raw.includes("ETIMEDOUT")) {
-        friendly = "请求超时了，AI 模型可能正在加载中，请稍等片刻后重试 ⏳";
-      } else if (raw.includes("Failed to fetch") || raw.includes("ECONNREFUSED")) {
-        friendly = "无法连接到后端服务，请确认服务是否已启动 🔌";
-      } else if (raw.includes("non-JSON")) {
-        friendly = "服务端返回了异常响应，可能正在启动中，请稍后重试 🔄";
+      const res = await fetch(`${SSE_BASE}/api/ai/query-stream`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: q }),
+      });
+
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(text || `Request failed with status ${res.status}`);
       }
-      toast.error("查询出了点问题", { description: friendly });
-      const errorMsg: ChatMessage = {
-        role: "assistant",
-        content: friendly,
-        timestamp: new Date(),
-      };
-      setMessages((prev) => [...prev, errorMsg]);
+
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+
+        const parts = buffer.split("\n\n");
+        buffer = parts.pop() ?? "";
+
+        let shouldBreak = false;
+
+        for (const block of parts) {
+          if (!block.trim()) continue;
+
+          let eventType = "";
+          let data = "";
+          for (const line of block.split("\n")) {
+            if (line.startsWith("event:")) eventType = line.slice(6).trim();
+            else if (line.startsWith("data:")) data = line.slice(5).trim();
+          }
+
+          if (eventType === "status") continue;
+
+          if (eventType === "meta") {
+            try {
+              meta = JSON.parse(data) as AiQueryResponse;
+              setMessages((prev) =>
+                prev.map((msg, i) =>
+                  i === prev.length - 1
+                    ? { ...msg, response: meta ? { ...meta, summary: "" } : undefined }
+                    : msg
+                )
+              );
+            } catch { /* ignore */ }
+            continue;
+          }
+
+          if (eventType === "done") { shouldBreak = true; break; }
+
+          if (eventType === "error") {
+            streamError = data;
+            shouldBreak = true;
+            break;
+          }
+
+          // 🔑 默认 message 事件：直接写 DOM，不走 React
+          if (data) {
+            accContentRef.current += data;
+            // 第一个 token：隐藏 placeholder
+            const ph = streamingPlaceholderRef.current;
+            if (ph && ph.style.display !== "none") {
+              ph.style.display = "none";
+            }
+            const el = streamingTextRef.current;
+            if (el) {
+              // 直接操作 DOM textContent — 零开销，无 React diff
+              el.textContent = accContentRef.current;
+            }
+            // rAF 节流滚动
+            scheduleScroll();
+          }
+        }
+
+        if (shouldBreak) break;
+      }
+    } catch (e) {
+      if (!streamError) {
+        const raw = String(e);
+        let friendly = "抱歉，AI 服务暂时不可用，请稍后再试。";
+        if (raw.includes("500")) {
+          friendly = "抱歉，AI 模型服务出了点问题，可能正在重启中，请稍后再试 🔧";
+        } else if (raw.includes("timeout") || raw.includes("Timeout") || raw.includes("ETIMEDOUT")) {
+          friendly = "请求超时了，AI 模型可能正在加载中，请稍等片刻后重试 ⏳";
+        } else if (raw.includes("Failed to fetch") || raw.includes("ECONNREFUSED")) {
+          friendly = "无法连接到后端服务，请确认服务是否已启动 🔌";
+        }
+        streamError = friendly;
+      }
     } finally {
       setLoading(false);
+      // 取消未执行的 rAF
+      if (rafIdRef.current) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = 0;
+      }
     }
+
+    // 🔑 流结束：一次性将最终内容同步到 React 状态
+    const finalContent = streamError || accContentRef.current || meta?.summary || "";
+    setMessages((prev) =>
+      prev.map((msg, i) => {
+        if (i !== prev.length - 1) return msg;
+        if (streamError) {
+          return { ...msg, content: finalContent, streaming: false };
+        }
+        return {
+          ...msg,
+          content: finalContent,
+          response: meta
+            ? { ...meta, summary: finalContent }
+            : undefined,
+          streaming: false,
+        };
+      })
+    );
   };
 
   return (
@@ -80,7 +221,12 @@ export default function AiPage() {
         </p>
         {status && (
           <div className="mt-2 flex items-center gap-3 text-xs text-muted-foreground">
-            <span className={cn("flex items-center gap-1", status.available ? "text-success" : "text-destructive")}>
+            <span
+              className={cn(
+                "flex items-center gap-1",
+                status.available ? "text-success" : "text-destructive"
+              )}
+            >
               <Zap size={12} />
               {status.available ? "在线" : "离线"}
             </span>
@@ -120,11 +266,18 @@ export default function AiPage() {
         {messages.map((msg, i) => (
           <div
             key={i}
-            className={cn("flex gap-3", msg.role === "user" ? "justify-end" : "justify-start")}
+            className={cn(
+              "flex gap-3",
+              msg.role === "user" ? "justify-end" : "justify-start"
+            )}
           >
             {msg.role === "assistant" && (
               <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary/10">
-                <Bot size={16} className="text-primary" />
+                {msg.streaming ? (
+                  <Loader2 size={16} className="animate-spin text-primary" />
+                ) : (
+                  <Bot size={16} className="text-primary" />
+                )}
               </div>
             )}
             <div
@@ -135,13 +288,28 @@ export default function AiPage() {
                   : "border border-border bg-muted/50"
               )}
             >
-              <p className="whitespace-pre-wrap text-sm">{msg.content}</p>
+              {/* 消息正文 */}
+              {msg.role === "assistant" && msg.streaming ? (
+                /* 🔑 流式阶段：用 ref 直接操作 DOM 文本，跳过 React 渲染 */
+                <p className="whitespace-pre-wrap text-sm leading-relaxed">
+                  {/* placeholder：第一个 token 到达前显示 */}
+                  <span ref={streamingPlaceholderRef} className="text-muted-foreground">
+                    {msg.response ? "正在生成回答..." : "思考中..."}
+                  </span>
+                  <span ref={streamingTextRef} />
+                  <span className="ml-0.5 animate-pulse">▊</span>
+                </p>
+              ) : msg.content ? (
+                <p className="whitespace-pre-wrap text-sm leading-relaxed">
+                  {msg.content}
+                </p>
+              ) : null}
 
-              {/* Action detail */}
+              {/* Action detail — 查询完成后显示 */}
               {msg.response && msg.response.action != null && (
                 <details className="mt-2">
                   <summary className="cursor-pointer text-xs text-muted-foreground hover:text-foreground">
-                    查看执行详情
+                    ▸ 查看执行详情
                   </summary>
                   <pre className="mt-1 max-h-40 overflow-auto rounded bg-background p-2 font-mono text-xs">
                     {JSON.stringify(msg.response.action, null, 2)}
@@ -149,14 +317,14 @@ export default function AiPage() {
                 </details>
               )}
 
-              {/* Meta */}
-              {msg.response && (
+              {/* Meta — 流式结束后显示 */}
+              {msg.response && !msg.streaming && (
                 <div className="mt-2 flex items-center gap-3 text-xs text-muted-foreground">
                   <span className="flex items-center gap-1">
                     <Clock size={10} />
                     {formatMs(msg.response.elapsed_ms)}
                   </span>
-                  {msg.response.tokens_used && (
+                  {msg.response.tokens_used != null && (
                     <span>{msg.response.tokens_used} tokens</span>
                   )}
                 </div>
@@ -169,17 +337,6 @@ export default function AiPage() {
             )}
           </div>
         ))}
-
-        {loading && (
-          <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary/10">
-              <Loader2 size={16} className="animate-spin text-primary" />
-            </div>
-            <div className="rounded-xl border border-border bg-muted/50 px-4 py-3">
-              <p className="text-sm text-muted-foreground">思考中...</p>
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Input */}

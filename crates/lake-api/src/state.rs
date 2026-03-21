@@ -1,11 +1,10 @@
 use lake_engine::LakeQueryEngine;
-use lake_planner::AiPlanner;
+use lake_planner::{AiPlanner, StreamingLlmProvider};
 use lake_storage::{LocalFileStore, MetadataCatalog};
 use lake_vector::{EmbeddingPipeline, VectorSearchEngine};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use uuid::Uuid;
 
 /// 邮件导入任务状态
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +40,8 @@ pub struct AppState {
     pub embedding_pipeline: Option<Arc<EmbeddingPipeline>>,
     /// AI 查询规划器 (阶段三，可选 — 需要 LLM API 可用)
     pub ai_planner: Option<Arc<AiPlanner>>,
+    /// 流式 LLM Provider (用于 SSE 流式输出)
+    pub streaming_llm: Option<Arc<dyn StreamingLlmProvider>>,
     /// 后台导入任务状态
     pub ingest_tasks: Arc<RwLock<std::collections::HashMap<String, IngestTask>>>,
 }
@@ -58,6 +59,7 @@ impl AppState {
             vector_search: None,
             embedding_pipeline: None,
             ai_planner: None,
+            streaming_llm: None,
             ingest_tasks: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
@@ -76,6 +78,12 @@ impl AppState {
     /// 设置 AI 查询规划器
     pub fn with_ai_planner(mut self, planner: AiPlanner) -> Self {
         self.ai_planner = Some(Arc::new(planner));
+        self
+    }
+
+    /// 设置流式 LLM Provider
+    pub fn with_streaming_llm(mut self, llm: Arc<dyn StreamingLlmProvider>) -> Self {
+        self.streaming_llm = Some(llm);
         self
     }
 }

@@ -5,6 +5,7 @@ pub use client::{OpenAiCompatibleClient, LlmConfig};
 
 use anyhow::Result;
 use async_trait::async_trait;
+use futures::Stream;
 use types::{ChatMessage, ToolCall, ToolDefinition};
 
 /// LLM Provider trait — 统一 Kimi API / Ollama / OpenAI 兼容接口
@@ -22,6 +23,33 @@ pub trait LlmProvider: Send + Sync {
 
     /// 获取当前使用的模型名
     fn model(&self) -> &str;
+}
+
+/// 流式 LLM Provider trait（用于 SSE 流式输出）
+pub trait StreamingLlmProvider: Send + Sync {
+    /// 流式发送聊天请求，逐 token 返回
+    fn stream_chat(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Box<dyn Stream<Item = Result<ChatChunk>> + Send + 'static>;
+
+    /// 获取 provider 名称
+    fn name(&self) -> &str;
+
+    /// 获取当前使用的模型名
+    fn model(&self) -> &str;
+}
+
+/// 流式聊天 chunk
+#[derive(Debug, Clone)]
+pub struct ChatChunk {
+    /// 增量文本内容
+    pub content: Option<String>,
+    /// 是否已结束
+    pub done: bool,
+    /// Tool calls（如果有）
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// LLM 响应

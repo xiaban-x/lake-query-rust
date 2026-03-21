@@ -1,7 +1,14 @@
 use crate::state::AppState;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::sse::{Event, Sse};
 use axum::Json;
+use futures::{Stream, StreamExt};
+use std::error::Error;
+use async_stream::stream;
+
+// Type alias to avoid nested >> parsing issue with Result<Box<dyn Error>>
+type ChatStreamItem = Result<Event, Box<dyn Error + Send + Sync + 'static>>;
 use lake_core::types::QueryRequest;
 use lake_ingest::{CsvIngester, JsonIngester};
 #[cfg(feature = "doc-parse")]
@@ -808,6 +815,191 @@ pub async fn ai_query(
     }
 }
 
+/// SSE 流式 AI 查询 — 立即建立 SSE 连接，stream 内部执行决策 + 流式输出
+pub async fn ai_query_stream(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<AiQueryRequest>,
+) -> Result<Sse<impl Stream<Item = ChatStreamItem> + Send + 'static>, (StatusCode, Json<ApiResponse<()>>)>
+{
+    let planner = match &state.ai_planner {
+        Some(p) => p.clone(),
+        None => {
+            return Err(api_error(
+                "AI query is not available. Set LLM_API_KEY and LLM_API_URL to enable.".to_string(),
+            ));
+        }
+    };
+
+    let streaming_llm = match &state.streaming_llm {
+        Some(s) => s.clone(),
+        None => {
+            return Err(api_error(
+                "Streaming LLM is not available. Check LLM configuration.".to_string(),
+            ));
+        }
+    };
+
+    if request.query.trim().is_empty() {
+        return Err(api_bad_request("Query cannot be empty".to_string()));
+    }
+
+    info!("AI query stream request: '{}'", request.query);
+
+    let user_query = request.query.clone();
+
+    // 立即返回 SSE 连接，所有阻塞操作在 stream 内部执行
+    let event_stream = stream! {
+        let start = std::time::Instant::now();
+
+        // ① 发送 "thinking" 状态事件，前端立即显示"正在思考..."
+        yield Ok::<Event, Box<dyn Error + Send + Sync>>(
+            Event::default().event("status").data("thinking")
+        );
+
+        // ② 在 stream 内部执行 LLM 决策（非流式，因为需要解析 tool_calls）
+        let decision = match planner.decide(&user_query).await {
+            Ok(d) => d,
+            Err(e) => {
+                error!("AI decide failed: {:#}", e);
+                yield Ok(Event::default().event("error").data(format!("AI query failed: {:#}", e)));
+                return;
+            }
+        };
+
+        let decide_elapsed = start.elapsed().as_millis();
+        info!("AI decide completed in {}ms, kind={}", decide_elapsed, match &decision.kind {
+            lake_planner::DecisionKind::ToolCalls(_) => "tool_calls",
+            lake_planner::DecisionKind::DirectAnswer(_) => "direct_answer",
+            lake_planner::DecisionKind::Empty => "empty",
+        });
+
+        match &decision.kind {
+            lake_planner::DecisionKind::DirectAnswer(_) => {
+                // ③-A DirectAnswer：用流式 LLM 重新回答用户问题
+                // 这样用户能看到文字逐 token 出现，而不是等完再一次性显示
+                let system_prompt = match planner.build_system_prompt_pub() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        error!("Failed to build system prompt: {:#}", e);
+                        yield Ok(Event::default().event("error").data(format!("{:#}", e)));
+                        return;
+                    }
+                };
+
+                // 发送 meta 事件
+                let meta_json = serde_json::json!({
+                    "query": &user_query,
+                    "action": { "type": "direct_answer", "answer": "" },
+                    "summary": "",
+                    "elapsed_ms": decide_elapsed,
+                    "tokens_used": decision.tokens_used,
+                });
+                yield Ok(Event::default()
+                    .event("meta")
+                    .data(serde_json::to_string(&meta_json).unwrap_or_else(|_| "{}".to_string()))
+                );
+
+                let messages = vec![
+                    lake_planner::llm::types::ChatMessage::system(&system_prompt),
+                    lake_planner::llm::types::ChatMessage::user(&user_query),
+                ];
+
+                // 用流式 LLM 直接回答（不带 tools，让 LLM 直接输出文本）
+                let inner_stream = streaming_llm.stream_chat(&messages, None);
+                let mut inner_stream = Box::into_pin(inner_stream);
+
+                while let Some(chunk_result) = inner_stream.next().await {
+                    match chunk_result {
+                        Ok(chunk) => {
+                            if let Some(ref text) = chunk.content {
+                                yield Ok(Event::default().data(text.clone()));
+                            }
+                            if chunk.done {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            error!("[SSE] Stream error: {}", e);
+                            yield Ok(Event::default().event("error").data(format!("{}", e)));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            lake_planner::DecisionKind::ToolCalls(_) => {
+                // ③-B ToolCall：先执行工具，再用流式 LLM 生成总结
+                let action = match planner.execute_decision(&decision, &user_query).await {
+                    Ok(a) => a,
+                    Err(e) => {
+                        error!("Tool execution failed: {:#}", e);
+                        yield Ok(Event::default().event("error").data(format!("Tool execution failed: {:#}", e)));
+                        return;
+                    }
+                };
+
+                let tool_elapsed = start.elapsed().as_millis();
+
+                // 发送 meta 事件（包含工具执行结果）
+                let meta_json = serde_json::json!({
+                    "query": &user_query,
+                    "action": serde_json::to_value(&action).unwrap_or_default(),
+                    "summary": "",
+                    "elapsed_ms": tool_elapsed,
+                    "tokens_used": decision.tokens_used,
+                });
+                yield Ok(Event::default()
+                    .event("meta")
+                    .data(serde_json::to_string(&meta_json).unwrap_or_else(|_| "{}".to_string()))
+                );
+
+                // 用流式 LLM 生成总结
+                let summary_text = planner.build_summary_prompt(&action, &user_query);
+                let messages = vec![
+                    lake_planner::llm::types::ChatMessage::system(
+                        "你是一个数据查询助手，请用简洁的语言总结查询结果。直接输出总结内容，不要包含多余的前缀。"
+                    ),
+                    lake_planner::llm::types::ChatMessage::user(&summary_text),
+                ];
+
+                let inner_stream = streaming_llm.stream_chat(&messages, None);
+                let mut inner_stream = Box::into_pin(inner_stream);
+
+                while let Some(chunk_result) = inner_stream.next().await {
+                    match chunk_result {
+                        Ok(chunk) => {
+                            if let Some(ref text) = chunk.content {
+                                yield Ok(Event::default().data(text.clone()));
+                            }
+                            if chunk.done {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            error!("[SSE] Stream error: {}", e);
+                            yield Ok(Event::default().event("error").data(format!("{}", e)));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            lake_planner::DecisionKind::Empty => {
+                yield Ok(Event::default().data("LLM 返回了空响应，请重试。".to_string()));
+            }
+        }
+
+        let elapsed = start.elapsed().as_millis();
+        info!("AI query stream completed in {}ms", elapsed);
+
+        // ④ 发送 done 事件
+        yield Ok(Event::default().event("done").data(""));
+    };
+
+    Ok(Sse::new(event_stream)
+        .keep_alive(axum::response::sse::KeepAlive::new().interval(std::time::Duration::from_secs(15))))
+}
+
 // ========== AI 状态 (阶段三) ==========
 
 #[derive(Serialize)]
@@ -844,7 +1036,7 @@ pub async fn ai_status(
 mod mail_handlers {
     use super::*;
     use crate::state::{IngestTask, IngestTaskStatus};
-    use lake_ingest::{ImapConfig, MailIngester};
+    use lake_ingest::ImapConfig;
     use uuid::Uuid;
 
     #[derive(Deserialize)]

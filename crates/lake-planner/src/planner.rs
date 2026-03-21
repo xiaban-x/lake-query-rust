@@ -1,10 +1,13 @@
 use anyhow::{Context, Result};
+use futures::Stream;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::pin::Pin;
 use std::sync::Arc;
 use tracing::{info, warn, error};
 
 use crate::llm::types::{ChatMessage, ToolCall};
-use crate::llm::LlmProvider;
+use crate::llm::{ChatChunk, LlmProvider, StreamingLlmProvider};
 use crate::schema::SchemaContext;
 use crate::tools::ToolRegistry;
 
@@ -71,6 +74,24 @@ pub enum PlannerAction {
     },
 }
 
+/// LLM 决策结果 — decide() 的返回值
+#[derive(Debug, Clone)]
+pub struct LlmDecision {
+    pub kind: DecisionKind,
+    pub tokens_used: Option<u32>,
+}
+
+/// 决策类型
+#[derive(Debug, Clone)]
+pub enum DecisionKind {
+    /// LLM 返回了工具调用
+    ToolCalls(Vec<ToolCall>),
+    /// LLM 直接文本回答
+    DirectAnswer(String),
+    /// LLM 返回了空响应
+    Empty,
+}
+
 impl AiPlanner {
     /// 创建 AI 查询规划器
     pub fn new(
@@ -113,46 +134,13 @@ impl AiPlanner {
         let start = std::time::Instant::now();
         info!("AI Planner processing query: '{}'", user_query);
 
-        // 1. 构建 System Prompt（包含 Schema 信息）
-        let system_prompt = self.build_system_prompt()?;
+        // 1. LLM 决策
+        let decision = self.decide(user_query).await?;
 
-        // 2. 构建消息列表
-        let messages = vec![
-            ChatMessage::system(&system_prompt),
-            ChatMessage::user(user_query),
-        ];
+        // 2. 根据决策执行
+        let action = self.execute_decision(&decision, user_query).await?;
 
-        // 3. 获取可用工具
-        let has_vector = self.vector_search.is_some();
-        let tools = ToolRegistry::all_tools(has_vector);
-
-        // 4. 调用 LLM
-        let llm_response = match self.llm.chat(&messages, Some(&tools)).await {
-            Ok(resp) => resp,
-            Err(e) => {
-                error!("LLM chat request failed: {:#}", e);
-                anyhow::bail!("LLM chat request failed: {:#}", e);
-            }
-        };
-
-        let tokens_used = llm_response.usage.as_ref().map(|u| u.total_tokens);
-
-        // 5. 根据 LLM 响应决策执行
-        let action = if !llm_response.tool_calls.is_empty() {
-            // LLM 请求调用工具
-            self.execute_tool_calls(&llm_response.tool_calls, &messages, user_query).await?
-        } else if let Some(content) = &llm_response.content {
-            // LLM 直接给出文本回答
-            PlannerAction::DirectAnswer {
-                answer: content.clone(),
-            }
-        } else {
-            PlannerAction::Error {
-                message: "LLM returned empty response (no content and no tool calls)".to_string(),
-            }
-        };
-
-        // 6. 生成结果总结
+        // 3. 生成结果总结
         let summary = self.generate_summary(&action, user_query).await;
 
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -167,8 +155,73 @@ impl AiPlanner {
             action,
             summary,
             elapsed_ms,
-            tokens_used,
+            tokens_used: decision.tokens_used,
         })
+    }
+
+    /// LLM 决策结果
+    pub fn build_system_prompt_pub(&self) -> Result<String> {
+        self.build_system_prompt()
+    }
+
+    /// 第一步：LLM 决策 — 返回 tool_calls 或 content（DirectAnswer）
+    /// 这一步是非流式的（function calling 需要完整 JSON）
+    pub async fn decide(&self, user_query: &str) -> Result<LlmDecision> {
+        info!("AI Planner deciding for query: '{}'", user_query);
+
+        let system_prompt = self.build_system_prompt()?;
+        let messages = vec![
+            ChatMessage::system(&system_prompt),
+            ChatMessage::user(user_query),
+        ];
+
+        let has_vector = self.vector_search.is_some();
+        let tools = ToolRegistry::all_tools(has_vector);
+
+        let llm_response = self.llm.chat(&messages, Some(&tools)).await
+            .context("LLM chat request failed in decide()")?;
+
+        let tokens_used = llm_response.usage.as_ref().map(|u| u.total_tokens);
+
+        if !llm_response.tool_calls.is_empty() {
+            Ok(LlmDecision {
+                kind: DecisionKind::ToolCalls(llm_response.tool_calls),
+                tokens_used,
+            })
+        } else if let Some(content) = llm_response.content {
+            Ok(LlmDecision {
+                kind: DecisionKind::DirectAnswer(content),
+                tokens_used,
+            })
+        } else {
+            Ok(LlmDecision {
+                kind: DecisionKind::Empty,
+                tokens_used,
+            })
+        }
+    }
+
+    /// 第二步：根据决策执行工具调用（仅在 ToolCalls 场景使用）
+    pub async fn execute_decision(&self, decision: &LlmDecision, user_query: &str) -> Result<PlannerAction> {
+        match &decision.kind {
+            DecisionKind::ToolCalls(tool_calls) => {
+                let messages = vec![
+                    ChatMessage::system(&self.build_system_prompt()?),
+                    ChatMessage::user(user_query),
+                ];
+                self.execute_tool_calls(tool_calls, &messages, user_query).await
+            }
+            DecisionKind::DirectAnswer(answer) => {
+                Ok(PlannerAction::DirectAnswer {
+                    answer: answer.clone(),
+                })
+            }
+            DecisionKind::Empty => {
+                Ok(PlannerAction::Error {
+                    message: "LLM returned empty response (no content and no tool calls)".to_string(),
+                })
+            }
+        }
     }
 
     /// 构建 System Prompt
@@ -414,6 +467,76 @@ impl AiPlanner {
             }
             PlannerAction::DirectAnswer { answer } => answer.clone(),
             PlannerAction::Error { message } => format!("查询出错: {}", message),
+        }
+    }
+
+    /// 流式处理查询：先执行查询（阻塞），再流式返回 summary
+    pub async fn query_stream(
+        &self,
+        streaming_llm: Arc<dyn StreamingLlmProvider>,
+        user_query: &str,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<String>> + Send>>> {
+        // 先执行完整的查询流程（阻塞）
+        let result = self.query(user_query).await?;
+
+        // 构建 summary prompt
+        let summary_text = self.build_summary_prompt(&result.action, user_query);
+        let messages = vec![
+            ChatMessage::system("你是一个数据查询助手，请用简洁的语言总结查询结果。"),
+            ChatMessage::user(&summary_text),
+        ];
+
+        // 使用流式 LLM 生成 summary
+        let mut inner = streaming_llm.stream_chat(&messages, None);
+
+        // 直接用 poll_fn 轮询，poll_fn 会确保 inner 的生命周期正确
+        let stream = futures::stream::poll_fn(move |cx| {
+            let pinned = unsafe { Pin::new_unchecked(&mut (*inner)) };
+            pinned.poll_next(cx).map_ok(|chunk| {
+                chunk.content.unwrap_or_default()
+            })
+        });
+
+        // 转换为 Pin<Box<dyn Stream + Send>> 并返回
+        let boxed: Pin<Box<dyn Stream<Item = Result<String>> + Send>> = stream.boxed();
+        // 安全保证：boxed stream 会保持 inner 有效直到 drop
+        Ok(unsafe { std::mem::transmute(boxed) })
+    }
+
+    /// 构建 summary 所需的 prompt
+    pub fn build_summary_prompt(&self, action: &PlannerAction, user_query: &str) -> String {
+        match action {
+            PlannerAction::SqlQuery { sql, explanation, result } => {
+                let base = if !explanation.is_empty() {
+                    format!("{}\n\nSQL查询返回了 {} 条结果。\nSQL: {}", explanation, result.row_count, sql)
+                } else {
+                    format!("SQL查询返回了 {} 条结果。\nSQL: {}", result.row_count, sql)
+                };
+                format!("用户问题: {}\n\n{}", user_query, base)
+            }
+            PlannerAction::SemanticSearch { query, result } => {
+                format!(
+                    "用户问题: {}\n\n语义搜索「{}」找到 {} 条相关结果（耗时 {}ms）。",
+                    user_query, query, result.total, result.elapsed_ms
+                )
+            }
+            PlannerAction::HybridSearch { semantic_query, sql_filter: _, semantic_result, sql_result } => {
+                let mut base = format!(
+                    "用户问题: {}\n\n混合搜索完成：语义搜索「{}」找到 {} 条相关内容",
+                    user_query, semantic_query, semantic_result.total
+                );
+                if let Some(sql_res) = sql_result {
+                    base.push_str(&format!("，SQL 查询返回 {} 条结果", sql_res.row_count));
+                }
+                base.push('。');
+                base
+            }
+            PlannerAction::DirectAnswer { answer } => {
+                format!("用户问题: {}\n\n直接回答: {}", user_query, answer)
+            }
+            PlannerAction::Error { message } => {
+                format!("用户问题: {}\n\n查询出错: {}", user_query, message)
+            }
         }
     }
 }

@@ -269,3 +269,6 @@ export const aiQuery = (body: AiQueryRequest) =>
   });
 export const getAiStatus = () =>
   request<AiStatusResponse>("/api/ai/status");
+
+// SSE 流式 AI 查询现在在 page.tsx 中通过 @microsoft/fetch-event-source 实现
+// 绕过 Next.js rewrite 代理直连 Rust 后端

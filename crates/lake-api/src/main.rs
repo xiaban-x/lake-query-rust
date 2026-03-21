@@ -114,7 +114,8 @@ async fn main() -> Result<()> {
             config.model, config.base_url
         );
 
-        let llm_client = Arc::new(OpenAiCompatibleClient::new(config));
+        let llm_client = Arc::new(OpenAiCompatibleClient::new(config.clone()));
+        let streaming_llm = llm_client.clone();
         let schema_ctx = SchemaContext::new(catalog.clone());
 
         let planner = AiPlanner::new(
@@ -124,7 +125,9 @@ async fn main() -> Result<()> {
             vector_search_for_planner,
         );
 
-        state = state.with_ai_planner(planner);
+        state = state
+            .with_ai_planner(planner)
+            .with_streaming_llm(streaming_llm);
         info!("✅ AI Planner initialized");
     } else {
         warn!("⚠️  AI query unavailable (set LLM_API_URL and/or LLM_API_KEY to enable)");
